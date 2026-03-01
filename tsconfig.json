@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "strictNullChecks": true,
+    "skipLibCheck": true,
+
+    "noImplicitReturns": true,
+    "noImplicitAny": true,
+
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+
+    "esModuleInterop": true,
+
+    "types": ["node"],
+
+    "paths": {
+      "#/*": ["./src/*"],
+      "~/*": ["./tests/*"]
+    }
+  }
+}
