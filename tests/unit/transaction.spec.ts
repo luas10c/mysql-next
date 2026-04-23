@@ -1,0 +1,105 @@
+import { jest, describe, it, expect } from '@jest/globals'
+import { openTransaction, withSavepoint, withTransaction } from '#/transaction'
+import type { Connection } from '#/connection'
+
+interface QueryMockConnection {
+  query: jest.Mock<(sql: string) => Promise<unknown>>
+}
+
+describe('transaction helpers', () => {
+  it('commits successful transactions and rolls back failures', async () => {
+    const connection = {
+      query: jest.fn(async () => undefined)
+    } as unknown as QueryMockConnection
+
+    const result = await withTransaction(
+      connection as unknown as Connection,
+      async () => 'ok'
+    )
+    expect(result).toBe('ok')
+    expect(connection.query).toHaveBeenNthCalledWith(1, 'START TRANSACTION')
+    expect(connection.query).toHaveBeenNthCalledWith(2, 'COMMIT')
+
+    connection.query.mockReset()
+    connection.query.mockImplementation(async (sql: string) => {
+      if (sql === 'START TRANSACTION' || sql === 'ROLLBACK') return undefined
+      throw new Error('boom')
+    })
+
+    await expect(
+      withTransaction(connection as unknown as Connection, async () =>
+        connection.query('FAIL')
+      )
+    ).rejects.toThrow('boom')
+    expect(connection.query).toHaveBeenNthCalledWith(1, 'START TRANSACTION')
+    expect(connection.query).toHaveBeenLastCalledWith('ROLLBACK')
+  })
+
+  it('opens manual transactions with guarded commit and rollback', async () => {
+    const release = jest.fn()
+    const connection = {
+      query: jest.fn(async () => undefined)
+    } as unknown as QueryMockConnection
+
+    const tx = await openTransaction(
+      connection as unknown as Connection,
+      release
+    )
+    await tx.commit()
+    expect(connection.query).toHaveBeenNthCalledWith(1, 'START TRANSACTION')
+    expect(connection.query).toHaveBeenNthCalledWith(2, 'COMMIT')
+    expect(release).toHaveBeenCalledTimes(1)
+    await expect(tx.rollback()).rejects.toThrow(
+      'Transaction already committed or rolled back'
+    )
+
+    connection.query.mockReset()
+    release.mockReset()
+    connection.query.mockImplementation(async (sql: string) => {
+      if (sql === 'ROLLBACK') throw new Error('rollback failed')
+      return undefined
+    })
+    const tx2 = await openTransaction(
+      connection as unknown as Connection,
+      release
+    )
+    await tx2.rollback()
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles savepoints and validates names', async () => {
+    const connection = {
+      query: jest.fn(async () => undefined)
+    } as unknown as QueryMockConnection
+    const result = await withSavepoint(
+      connection as unknown as Connection,
+      'step1',
+      async () => 'ok'
+    )
+    expect(result).toBe('ok')
+    expect(connection.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT sp_step1')
+    expect(connection.query).toHaveBeenNthCalledWith(
+      2,
+      'RELEASE SAVEPOINT sp_step1'
+    )
+
+    connection.query.mockReset()
+    connection.query.mockImplementation(async (sql: string) => {
+      if (sql.startsWith('ROLLBACK TO SAVEPOINT')) throw new Error('ignore')
+      return undefined
+    })
+    await expect(
+      withSavepoint(connection as unknown as Connection, 'step1', async () =>
+        Promise.reject(new Error('boom'))
+      )
+    ).rejects.toThrow('boom')
+
+    await expect(
+      withSavepoint(
+        connection as unknown as Connection,
+        'bad-name',
+        async () => 'x'
+      )
+    ).rejects.toThrow('Unsafe savepoint name: bad-name')
+  })
+})

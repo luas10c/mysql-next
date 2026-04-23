@@ -1,0 +1,389 @@
+import { jest, describe, it, expect } from '@jest/globals'
+
+import { Pool } from '#/pool'
+import { Connection } from '#/connection'
+import type { QueryResult } from '#/connection'
+
+interface FakeConnection {
+  reset: () => Promise<void>
+  destroy: () => void
+  end: () => Promise<void>
+  ping: () => Promise<void>
+  socket: {
+    unref: () => void
+    ref: () => void
+  }
+}
+
+interface WaiterEntry {
+  resolve: (conn: Connection) => void
+  reject: (err: Error) => void
+  timeout: ReturnType<typeof setTimeout>
+}
+
+type PoolInternals = {
+  _closed: boolean
+  _active: Set<Connection>
+  _idle: Array<{ conn: Connection; timer: ReturnType<typeof setTimeout> }>
+  _resetting: Set<Connection>
+  _waiting: WaiterEntry[]
+  _createConnection(): Promise<Connection>
+  _recycleConnection(conn: Connection): Promise<void>
+  _removeIdle(conn: Connection): void
+}
+
+type TestConnection = Connection &
+  FakeConnection & {
+    query?: (sql: string, values?: unknown[]) => Promise<QueryResult>
+  }
+
+function asPoolWithInternals(pool: Pool): PoolInternals {
+  return pool as unknown as PoolInternals
+}
+
+function asTestConnection(conn: FakeConnection): TestConnection {
+  return conn as unknown as TestConnection
+}
+
+function createFakeConnection(): FakeConnection {
+  return {
+    reset: jest.fn(async () => undefined),
+    destroy: jest.fn(),
+    end: jest.fn(async () => undefined),
+    ping: jest.fn(async () => undefined),
+    socket: {
+      unref: jest.fn(),
+      ref: jest.fn()
+    }
+  }
+}
+
+describe('Pool release lifecycle', () => {
+  it('throws when acquiring from a closed pool', async () => {
+    const pool = new Pool({})
+    asPoolWithInternals(pool)._closed = true
+    await expect(pool.acquire()).rejects.toThrow('Pool is closed')
+  })
+
+  it('times out connection creation and waiting acquires', async () => {
+    jest.useFakeTimers()
+    const pool = new Pool({ connectTimeout: 1 })
+    const internals = asPoolWithInternals(pool)
+    jest
+      .spyOn(Connection.prototype, 'connect')
+      .mockImplementation(() => new Promise(() => {}) as never)
+    const create = internals._createConnection().catch((error: Error) => error)
+    await jest.advanceTimersByTimeAsync(2)
+    const createError = await create
+    expect(createError).toBeInstanceOf(Error)
+    expect((createError as Error).message).toBe('Connection timeout')
+
+    const waitPool = new Pool({ max: 0, acquireTimeout: 1 })
+    const waitInternals = asPoolWithInternals(waitPool)
+    const acquire = waitPool.acquire().catch((error: Error) => error)
+    waitInternals._waiting.splice(0, 1)
+    await jest.advanceTimersByTimeAsync(2)
+    const acquireError = await acquire
+    expect(acquireError).toBeInstanceOf(Error)
+    expect((acquireError as Error).message).toBe(
+      'Pool acquire timeout: no connection available'
+    )
+    expect(waitInternals._waiting).toHaveLength(0)
+    expect(waitInternals._waiting.filter(Boolean)).toHaveLength(0)
+    jest.useRealTimers()
+  })
+
+  it('supports event overload methods', () => {
+    const pool = new Pool({})
+    const listener = jest.fn()
+
+    expect(pool.on('drain', listener)).toBe(pool)
+    expect(pool.off('drain', listener)).toBe(pool)
+    expect(pool.once('drain', listener)).toBe(pool)
+    expect(
+      pool.emit('drain', { stats: { total: 0, idle: 0, waiting: 0 } })
+    ).toBe(true)
+  })
+
+  it('creates a connection and wires pool listeners', async () => {
+    const pool = new Pool({})
+    const internals = asPoolWithInternals(pool)
+    let queryHandler: ((event: unknown) => void) | undefined
+    const connect = jest
+      .spyOn(Connection.prototype, 'connect')
+      .mockResolvedValue(undefined as never)
+    const on = jest
+      .spyOn(Connection.prototype, 'on')
+      .mockImplementation(function (
+        this: Connection,
+        event: string,
+        handler: (...args: unknown[]) => void
+      ) {
+        if (event === 'query') queryHandler = handler
+        return this
+      })
+    const queryListener = jest.fn()
+    pool.on('query', queryListener)
+    const created = await internals._createConnection()
+
+    expect(created).toBeInstanceOf(Connection)
+    expect(connect).toHaveBeenCalled()
+    expect(on).toHaveBeenCalled()
+    queryHandler?.({ sql: 'SELECT 1' })
+    expect(queryListener).toHaveBeenCalled()
+  })
+
+  it('acquires from idle, creates fresh or waits when exhausted', async () => {
+    const pool = new Pool({ max: 1, acquireTimeout: 1 })
+    const internals = asPoolWithInternals(pool)
+    const idleConn = asTestConnection(createFakeConnection())
+    internals._idle.push({ conn: idleConn, timer: setTimeout(() => {}, 1) })
+
+    const reused = await pool.acquire()
+    expect(reused).toBe(idleConn)
+
+    const freshPool = new Pool({ max: 1 })
+    const freshInternals = asPoolWithInternals(freshPool)
+    const freshConn = asTestConnection(createFakeConnection())
+    freshInternals._createConnection = jest.fn(async () => freshConn)
+    expect(await freshPool.acquire()).toBe(freshConn)
+
+    const waitingPool = new Pool({ max: 0, acquireTimeout: 1 })
+    await expect(waitingPool.acquire()).rejects.toThrow(
+      'Pool acquire timeout: no connection available'
+    )
+
+    const waiterPool = new Pool({ max: 0, acquireTimeout: 100 })
+    const waitPromise = waiterPool.acquire()
+    const waiterConn = asTestConnection(createFakeConnection())
+    waiterPool.release(waiterConn)
+    await expect(waitPromise).resolves.toBe(waiterConn)
+
+    const recoverPool = new Pool({ max: 1 })
+    const recoverInternals = asPoolWithInternals(recoverPool)
+    const badIdle = asTestConnection(createFakeConnection())
+    badIdle.ping = jest.fn(async () => {
+      throw new Error('dead')
+    })
+    recoverInternals._idle.push({
+      conn: badIdle,
+      timer: setTimeout(() => {}, 1)
+    })
+    const freshAfterDead = asTestConnection(createFakeConnection())
+    recoverInternals._createConnection = jest.fn(async () => freshAfterDead)
+    expect(await recoverPool.acquire()).toBe(freshAfterDead)
+  })
+
+  it('resets the session before returning a connection to idle', async () => {
+    const pool = new Pool({})
+    const conn = asTestConnection(createFakeConnection())
+
+    pool._active.add(conn)
+    pool.release(conn)
+    await Promise.resolve()
+
+    expect(conn.reset).toHaveBeenCalledTimes(1)
+    expect(pool.idleCount).toBe(1)
+  })
+
+  it('waits for recycle before reusing a released connection when max is 1', async () => {
+    const pool = new Pool({ max: 1 })
+    const internals = asPoolWithInternals(pool)
+    const conn = asTestConnection(createFakeConnection())
+    const createConnection = jest.spyOn(internals, '_createConnection')
+
+    let finishReset: (() => void) | undefined
+    conn.reset = jest.fn(
+      () => new Promise<void>((resolve) => (finishReset = resolve))
+    )
+
+    internals._active.add(conn)
+    pool.release(conn)
+
+    const acquirePromise = pool.acquire()
+
+    expect(createConnection).not.toHaveBeenCalled()
+    expect(pool.waitingCount).toBe(1)
+
+    finishReset?.()
+
+    await expect(acquirePromise).resolves.toBe(conn)
+    expect(conn.reset).toHaveBeenCalledTimes(1)
+  })
+
+  it('destroys the connection when reset fails', async () => {
+    const pool = new Pool({})
+    const drain = jest.fn()
+    pool.on('drain', drain)
+    const conn = {
+      ...createFakeConnection(),
+      reset: jest.fn(async () => {
+        throw new Error('reset failed')
+      })
+    } as unknown as TestConnection
+
+    pool._active.add(conn)
+    pool.release(conn)
+    await Promise.resolve()
+
+    expect(conn.destroy).toHaveBeenCalledTimes(1)
+    expect(pool.idleCount).toBe(0)
+    expect(drain).toHaveBeenCalled()
+
+    const busyPool = new Pool({})
+    const busyInternals = asPoolWithInternals(busyPool)
+    busyInternals._active.add(asTestConnection(createFakeConnection()))
+    const busyDrain = jest.fn()
+    busyPool.on('drain', busyDrain)
+    const busyConn = {
+      ...createFakeConnection(),
+      reset: jest.fn(async () => {
+        throw new Error('reset failed')
+      })
+    } as unknown as TestConnection
+    busyInternals._active.add(busyConn)
+    busyPool.release(busyConn)
+    await Promise.resolve()
+    expect(busyDrain).not.toHaveBeenCalled()
+  })
+
+  it('recycles to waiting consumers or destroys when pool is closed', async () => {
+    const pool = new Pool({})
+    const internals = asPoolWithInternals(pool)
+    const conn = asTestConnection(createFakeConnection())
+
+    const resolve = jest.fn()
+    const timeout = setTimeout(() => {}, 1)
+    internals._waiting.push({ resolve, reject: jest.fn(), timeout })
+    await internals._recycleConnection(conn)
+    expect(resolve).toHaveBeenCalledWith(conn)
+
+    const closedPool = new Pool({})
+    const closedInternals = asPoolWithInternals(closedPool)
+    closedInternals._closed = true
+    const closedConn = asTestConnection(createFakeConnection())
+    await closedInternals._recycleConnection(closedConn)
+    expect(closedConn.destroy).toHaveBeenCalled()
+
+    const idlePool = new Pool({ idleTimeout: 1 })
+    const idleInternals = asPoolWithInternals(idlePool)
+    const drainListener = jest.fn()
+    idlePool.on('drain', drainListener)
+    const idleConn = asTestConnection(createFakeConnection())
+    await idleInternals._recycleConnection(idleConn)
+    expect(idleConn.socket.unref).toHaveBeenCalled()
+    expect(drainListener).toHaveBeenCalled()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(idleConn.end).toHaveBeenCalled()
+
+    const failingIdlePool = new Pool({ idleTimeout: 1 })
+    const failingIdleInternals = asPoolWithInternals(failingIdlePool)
+    const failingIdleConn = {
+      ...createFakeConnection(),
+      end: jest.fn(async () => {
+        throw new Error('close failed')
+      })
+    } as unknown as TestConnection
+    await failingIdleInternals._recycleConnection(failingIdleConn)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(failingIdleConn.end).toHaveBeenCalled()
+
+    const busyPool = new Pool({})
+    const busyInternals = asPoolWithInternals(busyPool)
+    busyInternals._active.add(asTestConnection(createFakeConnection()))
+    const busyDrain = jest.fn()
+    busyPool.on('drain', busyDrain)
+    await busyInternals._recycleConnection(
+      asTestConnection(createFakeConnection())
+    )
+    expect(busyDrain).not.toHaveBeenCalled()
+  })
+
+  it('supports query, withConnection, end, destroy and stats', async () => {
+    const pool = new Pool({})
+    const internals = asPoolWithInternals(pool)
+    const conn = asTestConnection(createFakeConnection())
+    conn.query = jest.fn(async () => ({ ok: true }) as unknown as QueryResult)
+    jest.spyOn(pool, 'acquire').mockResolvedValue(conn)
+    jest.spyOn(pool, 'release').mockImplementation(() => {})
+
+    await expect(pool.query('SELECT 1', [])).resolves.toEqual({ ok: true })
+    await expect(pool.withConnection(async () => 'ok')).resolves.toBe('ok')
+    expect(pool.release).toHaveBeenCalledTimes(2)
+
+    internals._idle.push({ conn, timer: setTimeout(() => {}, 1) })
+    internals._active.add(asTestConnection(createFakeConnection()))
+    internals._resetting.add(asTestConnection(createFakeConnection()))
+    expect(pool.totalCount).toBe(3)
+    expect(pool.idleCount).toBe(1)
+    expect(pool.waitingCount).toBe(0)
+    expect(pool.stats).toEqual({ total: 3, idle: 1, waiting: 0 })
+
+    await pool.end()
+    const closePool = new Pool({})
+    const closeInternals = asPoolWithInternals(closePool)
+    const timeout = setTimeout(() => {}, 1)
+    const reject = jest.fn()
+    closeInternals._waiting.push({ resolve: jest.fn(), reject, timeout })
+    await closePool.end()
+    expect(reject).toHaveBeenCalled()
+    expect((reject.mock.calls[0][0] as Error).message).toBe('Pool is closing')
+
+    internals._idle.push({ conn, timer: setTimeout(() => {}, 1) })
+    internals._active.add(asTestConnection(createFakeConnection()))
+    internals._resetting.add(asTestConnection(createFakeConnection()))
+    pool.destroy()
+
+    const destroyPool = new Pool({})
+    const destroyInternals = asPoolWithInternals(destroyPool)
+    const destroyTimeout = setTimeout(() => {}, 1)
+    const destroyReject = jest.fn()
+    destroyInternals._waiting.push({
+      resolve: jest.fn(),
+      reject: destroyReject,
+      timeout: destroyTimeout
+    })
+    destroyPool.destroy()
+    expect(destroyReject).toHaveBeenCalled()
+  })
+
+  it('removes idle entries and forwards connection errors', async () => {
+    const pool = new Pool({})
+    const internals = asPoolWithInternals(pool)
+    const errorListener = jest.fn()
+    pool.on('error', errorListener)
+    let errorHandler: ((err: Error) => void) | undefined
+    const connect = jest
+      .spyOn(Connection.prototype, 'connect')
+      .mockResolvedValue(undefined as never)
+    const on = jest
+      .spyOn(Connection.prototype, 'on')
+      .mockImplementation(function (
+        this: Connection,
+        event: string,
+        handler: (...args: unknown[]) => void
+      ) {
+        if (event === 'error') errorHandler = handler
+        return this
+      })
+    const created = await internals._createConnection()
+    internals._idle.push({ conn: created, timer: setTimeout(() => {}, 1) })
+    internals._active.add(created)
+    errorHandler?.(new Error('boom'))
+    expect(errorListener).toHaveBeenCalled()
+    connect.mockRestore()
+    on.mockRestore()
+
+    const removePool = new Pool({})
+    const removeInternals = asPoolWithInternals(removePool)
+    const idleConn = asTestConnection(createFakeConnection())
+    removeInternals._idle.push({
+      conn: idleConn,
+      timer: setTimeout(() => {}, 1)
+    })
+    removeInternals._removeIdle(idleConn)
+    expect(removePool.idleCount).toBe(0)
+    removeInternals._removeIdle(idleConn)
+    expect(removePool.idleCount).toBe(0)
+  })
+})
