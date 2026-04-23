@@ -1,4 +1,4 @@
-<img src="https://github.com/luas10c/node-mysql/blob/main/mysql.png?raw=true" alt="mysql-next" width="344" align="left" hspace="18" />
+<img src="https://github.com/luas10c/mysql-next/blob/main/mysql.png?raw=true" alt="mysql-next" width="344" align="left" hspace="18" />
 
 - [Fast full-featured MySQL client for Node.js](https://github.com/luas10c/mysql-next)
 - 🏷️ ES6 Tagged Template
@@ -15,9 +15,7 @@
 npm install mysql-next
 ```
 
-### Usage
-
-Create your `sql` database instance.
+### Quick Start
 
 ```js
 // db.js
@@ -33,8 +31,6 @@ const sql = mysql('mysql://root:password@localhost:3306/app', {
 
 export default sql
 ```
-
-Simply import for use elsewhere.
 
 ```js
 // users.js
@@ -62,28 +58,6 @@ export async function insertUser({ name, age }) {
 }
 ```
 
-#### ESM dynamic imports
-
-```js
-const { default: mysql } = await import('mysql-next')
-```
-
-## Table of Contents
-
-- [Connection](#connection)
-- [Queries](#queries)
-- [Building queries](#building-queries)
-- [Transactions](#transactions)
-- [Result Array](#result-array)
-- [Connection details](#connection-details)
-- [Reserved and direct connections](#reserved-and-direct-connections)
-- [Custom types](#custom-types)
-- [Observability](#observability)
-- [Teardown / Cleanup](#teardown--cleanup)
-- [Error handling](#error-handling)
-- [TypeScript support](#typescript-support)
-- [Migration tools](#migration-tools)
-
 ## Connection
 
 ### `mysql([url], [options])`
@@ -108,15 +82,11 @@ const sql = mysql('mysql://username:password@host:3306/database', {
 })
 ```
 
-More details can be found in the [Connection details section](#connection-details).
-
 ## Queries
 
 ### `await sql\`...\``
 
-`mysql-next` uses tagged template functions to process parameters before interpolation. This gives you safe parameter handling and query building helpers without manual escaping.
-
-All generic values are converted to `?` placeholders and sent separately to MySQL.
+`mysql-next` uses tagged templates and sends interpolated values as bound parameters.
 
 ```js
 const users = await sql`
@@ -127,12 +97,6 @@ const users = await sql`
   where age > ${60}
 `
 ```
-
-Queries are executed when awaited.
-
-### Query parameters
-
-No special handling is necessary. Just use interpolated values.
 
 ```js
 const name = 'Mur'
@@ -152,9 +116,7 @@ Do not wrap interpolated values in quotes like `'${name}'`. The driver already t
 
 ## Building queries
 
-`mysql-next` supports safe dynamic query construction with nested fragments and helpers.
-
-### Dynamic inserts
+### Insert and update helpers
 
 ```js
 const user = {
@@ -165,16 +127,6 @@ const user = {
 await sql`insert into users ${sql(user)}`
 
 // insert into users (`name`, `age`) values (?, ?)
-```
-
-### Dynamic updates
-
-```js
-const user = {
-  id: 1,
-  name: 'Walter',
-  age: 80
-}
 
 await sql`
   update users
@@ -185,7 +137,7 @@ await sql`
 // update users set `name` = ?, `age` = ? where id = ?
 ```
 
-### Dynamic values and `where in`
+### Lists and partial fragments
 
 ```js
 const ids = [1, 2, 3]
@@ -196,11 +148,7 @@ const users = await sql`
   from users
   where id in ${sql(ids)}
 `
-```
 
-### Partial queries
-
-```js
 const olderThan = (x) => sql.fragment`and age > ${x}`
 const filterAge = true
 
@@ -210,19 +158,6 @@ await sql`
   from users
   where name is not null
   ${filterAge ? olderThan(50) : sql.fragment``}
-`
-```
-
-### Dynamic filters
-
-```js
-const id = 1
-
-await sql`
-  select
-    *
-  from users
-  ${id ? sql.fragment`where id = ${id}` : sql.fragment``}
 `
 ```
 
@@ -254,17 +189,6 @@ await sql`
   from ${table}
 `
 ```
-
-### Quick primer on interpolation
-
-| Interpolation syntax                   | Usage          | Example                                                                 |
-| -------------------------------------- | -------------- | ----------------------------------------------------------------------- |
-| `${sql.fragment``}`                    | SQL fragments  | ``sql`select \* from users ${sql.fragment`order by created_at desc`}``` |
-| `${sql.identifier('users')}`           | identifiers    | ``sql`select \* from ${sql.identifier('users')}```                      |
-| `${sql({ name: 'Murray' })}`           | insert helpers | ``sql`insert into users ${sql({ name: 'Murray' })}```                   |
-| `${sql({ name: 'Murray' }, 'update')}` | update helpers | ``sql`update users set ${sql({ name: 'Murray' }, 'update')}```          |
-| `${sql([1, 2, 3])}`                    | value lists    | ``sql`select \* from users where id in ${sql([1, 2, 3])}```             |
-| `${'value'}`                           | scalar values  | ``sql`select \* from users where name = ${'Murray'}```                  |
 
 ## Transactions
 
@@ -343,24 +267,9 @@ result.affectedRows
 result.lastInsertId
 ```
 
-### Numbers, bigint, decimal
-
-MySQL `FLOAT` and `DOUBLE` are returned as `number`.
-
-`DECIMAL` and `NEWDECIMAL` are returned as `string` by default to avoid precision loss.
-
-```js
-const rows = await sql`
-  select cast(123.45 as decimal(10,2)) as price
-`
-
-console.log(rows[0]?.price)
-// '123.45'
-```
-
 ## Connection details
 
-### All mysql-next options
+### Options
 
 ```js
 const sql = mysql('mysql://username:password@host:3306/database', {
@@ -501,10 +410,7 @@ const sql = mysql('mysql://root:password@localhost:3306/app', {
 })
 ```
 
-Currently supported custom parser hooks:
-
-- `types.decimal`
-- `types.newdecimal`
+Supported parser hooks: `types.decimal` and `types.newdecimal`.
 
 ## Observability
 
@@ -572,7 +478,7 @@ Connection and runtime errors from Node.js are forwarded as regular `Error` inst
 
 ## TypeScript support
 
-`mysql-next` has first-class TypeScript support. You can pass the expected row list type directly to a query.
+You can pass the expected row list type directly to a query.
 
 ```ts
 interface User {
@@ -604,25 +510,11 @@ const insert = await sql<InsertResult>`
 console.log(insert.lastInsertId)
 ```
 
-Exported result types:
-
-- `QueryResult`
-- `QueryRows`
-- `SelectResult<T>`
-- `CommandResult`
-- `InsertResult`
-- `UpdateResult`
-- `DeleteResult`
+Exported result types include `QueryResult`, `QueryRows`, `SelectResult<T>`, `CommandResult`, `InsertResult`, `UpdateResult`, and `DeleteResult`.
 
 ## Migration tools
 
-`mysql-next` does not ship with a migration system. Migrations are intentionally left out of scope for the driver itself.
-
-Typical approaches are:
-
-- use your existing migration tool and call `mysql-next` from it
-- keep SQL migrations in files and execute them during setup
-- integrate with your framework's migration layer
+`mysql-next` does not ship with a migration system. Use your existing migration tool or execute SQL files during setup.
 
 
 ## Support
@@ -630,7 +522,7 @@ Typical approaches are:
 Enjoying this tool? Consider supporting the project.
 
 <p>
-  <a href="https://buymeacoffee.com/luas10c" target="_blank" rel="noopener noreferrer"><img src="https://github.com/luas10c/node-mysql/blob/main/buymeacoffe.png?raw=true" alt="Buy me a coffee" width="180" /></a>
+  <a href="https://buymeacoffee.com/luas10c" target="_blank" rel="noopener noreferrer"><img src="https://github.com/luas10c/mysql-next/blob/main/buymeacoffe.png?raw=true" alt="Buy me a coffee" width="180" /></a>
 </p>
 
 ## License
