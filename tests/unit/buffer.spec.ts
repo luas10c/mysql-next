@@ -1,15 +1,17 @@
 import { describe, it, expect } from '@jest/globals'
 
 import {
-  buildPacket,
   readLengthEncodedInt,
   readLengthEncodedString,
   readNullTerminatedString,
-  readUInt24LE,
+  readUInt24LE
+} from '#/protocol/buffer-reader'
+import {
+  buildPacket,
   writeLengthEncodedInt,
   writeLengthEncodedString,
   writeUInt24LE
-} from '#/buffer'
+} from '#/protocol/buffer-writer'
 
 describe('buffer helpers', () => {
   it('reads and writes uint24 values', () => {

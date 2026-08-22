@@ -6,7 +6,7 @@ import {
   FieldFlags,
   ServerStatus,
   Types
-} from '#/constants'
+} from '#/utils/constants'
 
 describe('constants', () => {
   it('exposes protocol constants', () => {

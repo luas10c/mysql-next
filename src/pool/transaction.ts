@@ -1,13 +1,11 @@
-import type { Connection } from './connection'
+import type { Connection } from '../connection/connection'
 
 const SAVEPOINT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 function validateSavepointName(name: string): string {
-  // Savepoint names are interpolated into SQL directly, so they must be validated first.
   if (!SAVEPOINT_NAME_RE.test(name)) {
     throw new Error(`Unsafe savepoint name: ${name}`)
   }
-
   return `sp_${name}`
 }
 
@@ -17,7 +15,7 @@ export type FunctionWithoutArgs<T> = () => Promise<T>
 export async function withTransaction<T>(
   connection: Connection,
   fn: FunctionWithArgs<T>
-) {
+): Promise<T> {
   await connection.query('START TRANSACTION')
   try {
     const result = await fn(connection)
@@ -78,7 +76,7 @@ export async function withSavepoint<T>(
   connection: Connection,
   name: string,
   fn: FunctionWithoutArgs<T>
-) {
+): Promise<T> {
   const sp = validateSavepointName(name)
   await connection.query(`SAVEPOINT ${sp}`)
   try {

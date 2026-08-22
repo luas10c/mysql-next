@@ -1,0 +1,139 @@
+import { Types } from '../utils/constants'
+import { BufferWriter } from '../protocol/buffer-writer'
+import type { SqlPrimitive } from '../types'
+
+export function encodeDateTime(value: Date): Buffer {
+  if (Number.isNaN(value.getTime())) {
+    throw new Error('Invalid Date cannot be used in SQL')
+  }
+
+  const year = value.getFullYear()
+  const month = value.getMonth() + 1
+  const day = value.getDate()
+  const hours = value.getHours()
+  const minutes = value.getMinutes()
+  const seconds = value.getSeconds()
+  const milliseconds = value.getMilliseconds()
+
+  if (hours === 0 && minutes === 0 && seconds === 0 && milliseconds === 0) {
+    const buffer = Buffer.alloc(5)
+    buffer[0] = 4
+    buffer.writeUInt16LE(year, 1)
+    buffer[3] = month
+    buffer[4] = day
+    return buffer
+  }
+
+  if (milliseconds === 0) {
+    const buffer = Buffer.alloc(8)
+    buffer[0] = 7
+    buffer.writeUInt16LE(year, 1)
+    buffer[3] = month
+    buffer[4] = day
+    buffer[5] = hours
+    buffer[6] = minutes
+    buffer[7] = seconds
+    return buffer
+  }
+
+  const buffer = Buffer.alloc(12)
+  buffer[0] = 11
+  buffer.writeUInt16LE(year, 1)
+  buffer[3] = month
+  buffer[4] = day
+  buffer[5] = hours
+  buffer[6] = minutes
+  buffer[7] = seconds
+  buffer.writeUInt32LE(milliseconds * 1000, 8)
+  return buffer
+}
+
+export function getMysqlType(val: SqlPrimitive): number {
+  if (val === null || val === undefined) return Types.NULL
+  if (typeof val === 'boolean') return Types.TINY
+  if (typeof val === 'number' && !Number.isFinite(val)) {
+    throw new Error('Non-finite numbers cannot be used in SQL')
+  }
+  if (typeof val === 'number' && Number.isInteger(val)) {
+    if (!Number.isSafeInteger(val)) {
+      throw new Error('Unsafe integers cannot be used in SQL')
+    }
+    return val >= -0x80000000 && val <= 0x7fffffff ? Types.LONG : Types.LONGLONG
+  }
+  if (typeof val === 'number') return Types.DOUBLE
+  if (typeof val === 'bigint') return Types.LONGLONG
+  if (val instanceof Date) return Types.DATETIME
+  if (Buffer.isBuffer(val)) return Types.BLOB
+  return Types.VAR_STRING
+}
+
+export function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
+  const buf = Buffer.alloc(values.length * 2)
+  values.forEach((v, i) => {
+    buf.writeUInt8(getMysqlType(v), i * 2)
+    buf.writeUInt8(0, i * 2 + 1)
+  })
+  return buf
+}
+
+export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
+  const writer = new BufferWriter()
+  for (const val of values) {
+    if (val === null || val === undefined) continue
+
+    if (typeof val === 'boolean') {
+      writer.writeUInt8(val ? 1 : 0)
+    } else if (typeof val === 'number' && Number.isInteger(val)) {
+      if (!Number.isSafeInteger(val)) {
+        throw new Error('Unsafe integers cannot be used in SQL')
+      }
+      if (val >= -0x80000000 && val <= 0x7fffffff) {
+        writer.writeInt32LE(val)
+      } else {
+        writer.writeBigInt64LE(BigInt(val))
+      }
+    } else if (typeof val === 'number') {
+      if (!Number.isFinite(val)) {
+        throw new Error('Non-finite numbers cannot be used in SQL')
+      }
+      writer.writeDoubleLE(val)
+    } else if (typeof val === 'bigint') {
+      writer.writeBigInt64LE(val)
+    } else if (val instanceof Date) {
+      writer.writeBuffer(encodeDateTime(val))
+    } else if (Buffer.isBuffer(val)) {
+      writer.writeLengthEncodedInt(val.length)
+      writer.writeBuffer(val)
+    } else {
+      const str = String(val)
+      writer.writeLengthEncodedString(str)
+    }
+  }
+  return writer.toBuffer()
+}
+
+export function buildExecutePayload(
+  stmtId: number,
+  values: SqlPrimitive[]
+): Buffer {
+  const nullBitmapSize = Math.ceil(values.length / 8)
+  const nullBitmap = Buffer.alloc(nullBitmapSize, 0)
+  values.forEach((v, i) => {
+    if (v === null || v === undefined)
+      nullBitmap[Math.floor(i / 8)] |= 1 << (i % 8)
+  })
+
+  const stmtIdBuf = Buffer.alloc(4)
+  stmtIdBuf.writeUInt32LE(stmtId, 0)
+
+  return Buffer.concat([
+    Buffer.from([0x17]), // COM_STMT_EXECUTE
+    stmtIdBuf,
+    Buffer.from([0x00]),
+    Buffer.from([0x01, 0x00, 0x00, 0x00]),
+    nullBitmap,
+    Buffer.from([0x01]),
+    buildTypeBuffer(values),
+    buildValuesBuffer(values)
+  ])
+}

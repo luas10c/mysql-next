@@ -5,7 +5,7 @@ import globals from 'globals'
 import js from '@eslint/js'
 import ts from 'typescript-eslint'
 
-import prettier from 'eslint-plugin-prettier'
+import stylistic from '@stylistic/eslint-plugin'
 
 import jest from 'eslint-plugin-jest'
 
@@ -14,17 +14,18 @@ export default defineConfig([
   js.configs.recommended,
   ts.configs.recommended,
   {
-    name: 'prettier/recommended',
-    plugins: { prettier },
-    languageOptions: {
-      globals: {
-        ...globals.node,
-        ...globals.es2022
-      }
-    },
-    rules: {
-      ...prettier.configs.recommended.rules
-    }
+    name: 'stylistic/customize',
+    ...stylistic.configs.customize({
+      indent: 2,
+      quotes: 'single',
+      quoteProps: 'consistent',
+      semi: false,
+      commaDangle: 'never',
+      maxLen: 80,
+      arrowParens: 'always',
+      objectCurlySpacing: true,
+      useTabs: false
+    })
   },
   {
     name: 'jest/recommended',

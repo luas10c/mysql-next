@@ -1,5 +1,6 @@
 import { jest, describe, it, expect } from '@jest/globals'
-import { Connection } from '#/connection'
+import { Connection } from '#/connection/connection'
+import type { PreparedStatementCache } from '#/pool/statement-cache'
 
 interface PreparedStatementTestEntry {
   id: number
@@ -17,11 +18,28 @@ interface ConnectionTestDouble {
   ) => Promise<PreparedStatementTestEntry>
   _getPreparedStatement: (sql: string) => Promise<PreparedStatementTestEntry>
   _closeStmt: (stmtId: number) => void
-  _preparedStatements: Map<string, PreparedStatementTestEntry>
-  _evictPreparedStatementsIfNeeded: (currentSql: string) => void
+  _preparedCache: PreparedStatementCache
 }
 
 describe('Connection prepared statement lifecycle', () => {
+  it('supports default constructor arguments', () => {
+    const conn = new Connection()
+    expect(conn.options).toEqual({})
+  })
+
+  it('supports connectionString in Connection constructor with overrides', () => {
+    const conn = new Connection('mysql://user:pass@localhost:3306/mydb?connectTimeout=5000', {
+      maxStatements: 50
+    })
+    expect(conn.options.host).toBe('localhost')
+    expect(conn.options.port).toBe(3306)
+    expect(conn.options.user).toBe('user')
+    expect(conn.options.password).toBe('pass')
+    expect(conn.options.database).toBe('mydb')
+    expect(conn.options.connectTimeout).toBe(5000)
+    expect(conn.options.maxStatements).toBe(50)
+  })
+
   it('reuses cached prepared statements per connection', async () => {
     const connection = new Connection({}) as unknown as ConnectionTestDouble
 
@@ -54,7 +72,7 @@ describe('Connection prepared statement lifecycle', () => {
 
     const closeStmt = jest.fn()
     connection._closeStmt = closeStmt
-    connection._preparedStatements.set('SELECT 1', {
+    connection._preparedCache.set('SELECT 1', {
       id: 1,
       sql: 'SELECT 1',
       params: [],
@@ -62,7 +80,7 @@ describe('Connection prepared statement lifecycle', () => {
       cached: true,
       lastUsedAt: 1
     })
-    connection._preparedStatements.set('SELECT 2', {
+    connection._preparedCache.set('SELECT 2', {
       id: 2,
       sql: 'SELECT 2',
       params: [],
@@ -71,10 +89,8 @@ describe('Connection prepared statement lifecycle', () => {
       lastUsedAt: 2
     })
 
-    connection._evictPreparedStatementsIfNeeded('SELECT 2')
-
     expect(closeStmt).toHaveBeenCalledWith(1)
-    expect(connection._preparedStatements.has('SELECT 1')).toBe(false)
-    expect(connection._preparedStatements.has('SELECT 2')).toBe(true)
+    expect(connection._preparedCache.get('SELECT 1')).toBeUndefined()
+    expect(connection._preparedCache.get('SELECT 2')).toBeDefined()
   })
 })

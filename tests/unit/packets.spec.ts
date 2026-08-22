@@ -1,16 +1,14 @@
 import { describe, it, expect } from '@jest/globals'
 
-import {
-  decodeBinaryRow,
-  decodeColumnDefinition,
-  decodeERR,
-  decodeOK,
-  decodeTextRow,
-  type ColumnInfo
-} from '#/packets'
-import { FieldFlags, Types } from '#/constants'
-import { writeLengthEncodedString } from '#/buffer'
-import { MySQLError } from '#/error'
+import { decodeBinaryRow, readBinaryValue } from '#/protocol/packets/binary-row'
+import { decodeColumnDefinition } from '#/protocol/packets/column'
+import { decodeERR } from '#/protocol/packets/err'
+import { decodeOK } from '#/protocol/packets/ok'
+import { decodeTextRow, getColumnKey, castTextValue } from '#/protocol/packets/text-row'
+import type { ColumnInfo } from '#/types'
+import { FieldFlags, Types } from '#/utils/constants'
+import { writeLengthEncodedString } from '#/protocol/buffer-writer'
+import { MySQLError } from '#/errors/mysql-error'
 import { parseConnectionString } from '#/index'
 
 function createColumn(name: string, columnType: number): ColumnInfo {
@@ -98,6 +96,13 @@ describe('decodeTextRow', () => {
     ])
 
     expect(row).toEqual({ value: null })
+  })
+
+  it('falls back to name when nameAlias is empty string', () => {
+    const col: ColumnInfo = { ...createColumn('original_name', Types.VAR_STRING), nameAlias: '' }
+    expect(getColumnKey(col)).toBe('original_name')
+    const row = decodeTextRow(encodeTextValue('value'), [col])
+    expect(row).toEqual({ original_name: 'value' })
   })
 
   it('prefers nameAlias when decoding text rows', () => {
@@ -202,6 +207,8 @@ describe('decodeTextRow', () => {
     const textCols = [
       createColumn('tiny', Types.TINY),
       createColumn('big', Types.LONGLONG),
+      createColumn('hugeBig', Types.LONGLONG),
+      createColumn('dateOnly', Types.DATE),
       createColumn('json', Types.JSON),
       createColumn('dt', Types.DATETIME),
       createColumn('plain', Types.VAR_STRING)
@@ -209,7 +216,9 @@ describe('decodeTextRow', () => {
 
     const textPayload = Buffer.concat([
       encodeTextValue('7'),
-      encodeTextValue('9007199254740993'),
+      encodeTextValue('12345'),
+      encodeTextValue('999999999999999999999'),
+      encodeTextValue('2024-05-10'),
       encodeTextValue('{"a":1}'),
       encodeTextValue('2024-01-02 03:04:05'),
       Buffer.from([0xfb])
@@ -217,12 +226,20 @@ describe('decodeTextRow', () => {
 
     const textRow = decodeTextRow(textPayload, textCols)
     expect(textRow.tiny).toBe(7)
-    expect(
-      typeof textRow.big === 'bigint' || typeof textRow.big === 'number'
-    ).toBe(true)
+    expect(textRow.big).toBe(12345)
+    expect(typeof textRow.hugeBig).toBe('bigint')
+    expect(textRow.hugeBig).toBe(999999999999999999999n)
+    expect(textRow.dateOnly).toBeInstanceOf(Date)
     expect(textRow.json).toEqual({ a: 1 })
     expect(textRow.dt).toBeInstanceOf(Date)
     expect(textRow.plain).toBeNull()
+
+    expect(castTextValue('2024-05-10', createColumn('d', Types.DATE))).toBeInstanceOf(Date)
+    expect(castTextValue('2024-05-10 12', createColumn('dt', Types.DATETIME))).toBeInstanceOf(Date)
+    expect(castTextValue('2024-05-10 12:30', createColumn('dt', Types.DATETIME))).toBeInstanceOf(Date)
+    expect(castTextValue('2024-05-10 12:30:45', createColumn('dt', Types.DATETIME))).toBeInstanceOf(Date)
+    expect(castTextValue('2024-05-10 12:30:45.123456', createColumn('dt', Types.DATETIME))).toBeInstanceOf(Date)
+    expect(castTextValue(null, createColumn('nil', Types.VAR_STRING))).toBeNull()
 
     const binaryCols = [
       { ...createColumn('u8', Types.TINY), flags: FieldFlags.UNSIGNED },
@@ -327,22 +344,52 @@ describe('decodeTextRow', () => {
   })
 
   it('covers null binary datetime/time and null-type values', () => {
+    const dt4Buf = Buffer.from([4, 0xe8, 0x07, 5, 10])
+    const dt7Buf = Buffer.from([7, 0xe8, 0x07, 5, 10, 12, 30, 45])
+    const time8Buf = Buffer.from([8, 0, 0, 0, 0, 0, 1, 2, 3])
+    const time12Buf = Buffer.from([12, 0, 0, 0, 0, 0, 1, 2, 3, 0x10, 0x27, 0, 0])
+
     const row = decodeBinaryRow(
       Buffer.concat([
         Buffer.from([0x00]),
+        Buffer.from([0x00, 0x00]),
         Buffer.from([0x00]),
         Buffer.from([0x00]),
-        Buffer.from([0x00]),
-        Buffer.from([0x00])
+        Buffer.from([0xfb]),
+        dt4Buf,
+        dt7Buf,
+        time8Buf,
+        time12Buf
       ]),
       [
         createColumn('typedNull', Types.NULL),
         createColumn('dt', Types.DATETIME),
-        createColumn('time', Types.TIME)
+        createColumn('time', Types.TIME),
+        createColumn('emptyStr', Types.VAR_STRING),
+        createColumn('dt4', Types.DATETIME),
+        createColumn('dt7', Types.DATETIME),
+        createColumn('time8', Types.TIME),
+        createColumn('time12', Types.TIME)
       ]
     )
 
-    expect(row).toEqual({ typedNull: null, dt: null, time: '00:00:00' })
+    expect(row).toEqual({
+      typedNull: null,
+      dt: null,
+      time: '00:00:00',
+      emptyStr: null,
+      dt4: new Date(2024, 4, 10, 0, 0, 0),
+      dt7: new Date(2024, 4, 10, 12, 30, 45),
+      time8: '01:02:03',
+      time12: '01:02:03.010000'
+    })
+
+    const defaultRow = decodeBinaryRow(
+      Buffer.concat([Buffer.from([0x00]), Buffer.from([0x00]), Buffer.from([5])]),
+      [createColumn('num', Types.TINY)]
+    )
+    expect(defaultRow).toEqual({ num: 5 })
+    expect(readBinaryValue(Buffer.from([5]), 0, createColumn('num', Types.TINY))).toEqual({ value: 5, bytesRead: 1 })
   })
 
   it('covers remaining decoder branches', () => {

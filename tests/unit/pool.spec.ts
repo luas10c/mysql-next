@@ -59,6 +59,24 @@ function createFakeConnection(): FakeConnection {
 }
 
 describe('Pool release lifecycle', () => {
+  it('supports default constructor arguments', () => {
+    const defaultPool = new Pool()
+    expect(defaultPool.options).toEqual({})
+  })
+
+  it('supports connectionString in Pool constructor with overrides', () => {
+    const pool = new Pool('mysql://user:pass@localhost:3306/mydb?max=15', {
+      connectTimeout: 5000
+    })
+    expect(pool.options.host).toBe('localhost')
+    expect(pool.options.port).toBe(3306)
+    expect(pool.options.user).toBe('user')
+    expect(pool.options.password).toBe('pass')
+    expect(pool.options.database).toBe('mydb')
+    expect(pool.options.max).toBe(15)
+    expect(pool.options.connectTimeout).toBe(5000)
+  })
+
   it('throws when acquiring from a closed pool', async () => {
     const pool = new Pool({})
     asPoolWithInternals(pool)._closed = true
@@ -81,15 +99,14 @@ describe('Pool release lifecycle', () => {
     const waitPool = new Pool({ max: 0, acquireTimeout: 1 })
     const waitInternals = asPoolWithInternals(waitPool)
     const acquire = waitPool.acquire().catch((error: Error) => error)
-    waitInternals._waiting.splice(0, 1)
+    waitInternals._waiting.shift()
     await jest.advanceTimersByTimeAsync(2)
     const acquireError = await acquire
     expect(acquireError).toBeInstanceOf(Error)
     expect((acquireError as Error).message).toBe(
       'Pool acquire timeout: no connection available'
     )
-    expect(waitInternals._waiting).toHaveLength(0)
-    expect(waitInternals._waiting.filter(Boolean)).toHaveLength(0)
+    expect(waitInternals._waiting.length).toBe(0)
     jest.useRealTimers()
   })
 
@@ -162,9 +179,7 @@ describe('Pool release lifecycle', () => {
     const recoverPool = new Pool({ max: 1 })
     const recoverInternals = asPoolWithInternals(recoverPool)
     const badIdle = asTestConnection(createFakeConnection())
-    badIdle.ping = jest.fn(async () => {
-      throw new Error('dead')
-    })
+    badIdle.socket.destroyed = true
     recoverInternals._idle.push({
       conn: badIdle,
       timer: setTimeout(() => {}, 1)
@@ -309,7 +324,12 @@ describe('Pool release lifecycle', () => {
 
     await expect(pool.query('SELECT 1', [])).resolves.toEqual({ ok: true })
     await expect(pool.withConnection(async () => 'ok')).resolves.toBe('ok')
-    expect(pool.release).toHaveBeenCalledTimes(2)
+    await expect(
+      pool.withConnection(async () => {
+        throw new Error('callback error')
+      })
+    ).rejects.toThrow('callback error')
+    expect(pool.release).toHaveBeenCalledTimes(3)
 
     internals._idle.push({ conn, timer: setTimeout(() => {}, 1) })
     internals._active.add(asTestConnection(createFakeConnection()))
@@ -371,19 +391,65 @@ describe('Pool release lifecycle', () => {
     internals._active.add(created)
     errorHandler?.(new Error('boom'))
     expect(errorListener).toHaveBeenCalled()
+
+    // Test error listener when pool has zero error listeners
+    const noListenerPool = new Pool({})
+    const noListenerInternals = asPoolWithInternals(noListenerPool)
+    let noListenerHandler: ((err: Error) => void) | undefined
+    on.mockImplementation(function (
+      this: Connection,
+      event: string,
+      handler: (...args: unknown[]) => void
+    ) {
+      if (event === 'error') noListenerHandler = handler
+      return this
+    })
+    const noListenerCreated = await noListenerInternals._createConnection()
+    expect(() => noListenerHandler?.(new Error('boom'))).not.toThrow()
+
     connect.mockRestore()
     on.mockRestore()
 
     const removePool = new Pool({})
     const removeInternals = asPoolWithInternals(removePool)
-    const idleConn = asTestConnection(createFakeConnection())
+    const idleConn1 = asTestConnection(createFakeConnection())
+    const idleConn2 = asTestConnection(createFakeConnection())
     removeInternals._idle.push({
-      conn: idleConn,
+      conn: idleConn1,
       timer: setTimeout(() => {}, 1)
     })
-    removeInternals._removeIdle(idleConn)
+    removeInternals._idle.push({
+      conn: idleConn2,
+      timer: setTimeout(() => {}, 1)
+    })
+    removeInternals._removeIdle(idleConn1)
+    expect(removePool.idleCount).toBe(1)
+    removeInternals._removeIdle(idleConn2)
     expect(removePool.idleCount).toBe(0)
-    removeInternals._removeIdle(idleConn)
-    expect(removePool.idleCount).toBe(0)
+
+    let closeHandler: (() => void) | undefined
+    const closeConnectionPool = new Pool({})
+    const drainCloseListener = jest.fn()
+    closeConnectionPool.on('drain', drainCloseListener)
+    const closeConnDouble = asPoolWithInternals(closeConnectionPool)
+    jest.spyOn(Connection.prototype, 'connect').mockResolvedValue(undefined as never)
+    jest.spyOn(Connection.prototype, 'on').mockImplementation(function (
+      this: Connection,
+      event: string,
+      handler: (...args: unknown[]) => void
+    ) {
+      if (event === 'close') closeHandler = handler
+      return this
+    })
+    const createdConn = await closeConnDouble._createConnection()
+    const activeConnDouble = asTestConnection(createFakeConnection())
+    closeConnDouble._active.add(createdConn)
+    closeConnDouble._active.add(activeConnDouble)
+    closeHandler?.()
+    expect(closeConnDouble._active.has(createdConn)).toBe(false)
+    expect(drainCloseListener).not.toHaveBeenCalled()
+    closeConnDouble._active.delete(activeConnDouble)
+    closeHandler?.()
+    expect(drainCloseListener).toHaveBeenCalled()
   })
 })

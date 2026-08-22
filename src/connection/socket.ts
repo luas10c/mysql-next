@@ -1,0 +1,61 @@
+import { createConnection, type Socket } from 'node:net'
+import {
+  connect as createTlsConnection,
+  type ConnectionOptions as TlsConnectionOptions,
+  type TLSSocket
+} from 'node:tls'
+
+export type AnySocket = Socket | TLSSocket
+
+export interface SocketOptions {
+  host?: string
+  port?: number
+  socketPath?: string
+}
+
+export function createNetSocket(options: SocketOptions): AnySocket {
+  if (options.socketPath) {
+    return createConnection(options.socketPath)
+  }
+
+  return createConnection({
+    host: options.host ?? '127.0.0.1',
+    port: options.port ?? 3306
+  })
+}
+
+export function createTlsSocket(
+  options: TlsConnectionOptions & { socket: AnySocket; host: string }
+): TLSSocket {
+  return createTlsConnection(options)
+}
+
+export function upgradeSocketToTls(
+  socket: AnySocket,
+  options: TlsConnectionOptions & { host: string },
+  tlsFactory: typeof createTlsSocket = createTlsSocket
+): Promise<TLSSocket> {
+  return new Promise((resolve, reject) => {
+    const host = options.host || '127.0.0.1'
+
+    const tlsSocket = tlsFactory({
+      ...options,
+      socket,
+      host,
+      servername: options.servername ?? host
+    })
+
+    const handleError = (err: Error) => {
+      tlsSocket.removeListener('secureConnect', handleSecureConnect)
+      reject(err)
+    }
+
+    const handleSecureConnect = () => {
+      tlsSocket.removeListener('error', handleError)
+      resolve(tlsSocket)
+    }
+
+    tlsSocket.once('error', handleError)
+    tlsSocket.once('secureConnect', handleSecureConnect)
+  })
+}

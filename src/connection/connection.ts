@@ -1,97 +1,44 @@
-import { createConnection, type Socket } from 'node:net'
 import { EventEmitter } from 'node:events'
+import type { TLSSocket } from 'node:tls'
+import { PacketParser, type Packet } from '../protocol/packet-parser'
+import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '../protocol/buffer-writer'
+import { readLengthEncodedInt } from '../protocol/buffer-reader'
+import { scrambleNativePassword, scrambleCachingSha2Password } from '../protocol/auth'
+import { decodeOK } from '../protocol/packets/ok'
+import { decodeERR } from '../protocol/packets/err'
+import { decodeColumnDefinition } from '../protocol/packets/column'
+import { decodeTextRow, precomputeColumnKeys } from '../protocol/packets/text-row'
+import { decodeBinaryRow } from '../protocol/packets/binary-row'
+import { Capabilities, Commands } from '../utils/constants'
 import {
-  connect as createTlsConnection,
-  type ConnectionOptions as TlsConnectionOptions,
-  type TLSSocket
-} from 'node:tls'
-import { PacketParser } from './parser'
+  createNetSocket,
+  upgradeSocketToTls,
+  type AnySocket
+} from './socket'
+import { FastQueue } from '../pool/queue'
+import { resolveConnectionOptions } from '../utils/connection-string'
 import {
-  buildPacket,
-  MAX_PACKET_PAYLOAD_LENGTH,
-  readLengthEncodedInt
-} from './buffer'
-import { scrambleNativePassword, scrambleCachingSha2Password } from './util'
+  PreparedStatementCache,
+  type PreparedStatementEntry
+} from '../pool/statement-cache'
 import {
-  decodeOK,
-  decodeERR,
-  decodeColumnDefinition,
-  decodeTextRow,
-  decodeBinaryRow,
-  type MysqlTypeParsers
-} from './packets'
-import { Capabilities, Commands, Types } from './constants'
-
-export interface ConnectionOptions {
-  host?: string
-  port?: number
-  socketPath?: string
-  user?: string
-  password?: string | (() => string | Promise<string>)
-  database?: string
-  connectTimeout?: number
-  ssl?: boolean | TlsConnectionOptions
-  types?: MysqlTypeParsers
-  prepare?: boolean
-  maxStatements?: number
-}
-
-export interface QueryEvent {
-  sql: string
-  connectionId?: number
-  serverConnectionId?: number
-  duration: number
-  acquireDuration?: number
-  valuesCount: number
-  protocol: 'text' | 'prepared'
-  rowCount?: number
-  error?: Error
-  errorCode?: number
-  sqlState?: string
-}
-
-export interface ConnectionEvents {
-  query: (event: QueryEvent) => void
-  error: (error: Error) => void
-  close: () => void
-}
-
-export interface Packet {
-  sequenceId: number
-  payload: Buffer
-}
-
-export interface OkPacket {
-  affectedRows: number
-  lastInsertId: number
-  statusFlags: number
-  warnings: number
-  message: string
-}
-
-export type SqlPrimitive =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | Date
-  | Buffer
-
-export interface ColumnInfo {
-  name: string
-  nameAlias: string
-  table: string
-  tableAlias: string
-  schema: string
-  catalog: string
-  columnType: number
-  columnLength: number
-  charsetNr: number
-  flags: number
-  decimals: number
-}
+  buildExecutePayload,
+  buildPingPayload,
+  buildPreparePayload,
+  buildClosePayload,
+  buildQueryPayload,
+  inferCommand
+} from '../commands'
+import type {
+  ConnectionOptions,
+  ConnectionEvents,
+  QueryResult,
+  QueryRows,
+  CommandResult,
+  ColumnInfo,
+  SqlPrimitive,
+  QueryEvent
+} from '../types'
 
 const CLIENT_FLAGS =
   Capabilities.CLIENT_LONG_PASSWORD |
@@ -101,30 +48,6 @@ const CLIENT_FLAGS =
   Capabilities.CLIENT_PLUGIN_AUTH |
   Capabilities.CLIENT_LONG_FLAG |
   Capabilities.CLIENT_DEPRECATE_EOF
-
-export interface QueryRows<T = Record<string, unknown>> extends Array<T> {
-  columns: ColumnInfo[]
-  count: number
-}
-
-export type SelectResult<T = Record<string, unknown>> = QueryRows<T>
-
-export interface CommandResult<
-  TCommand extends string = string
-> extends OkPacket {
-  count: number
-  command: TCommand
-}
-
-export type InsertResult = CommandResult<'INSERT'>
-
-export type UpdateResult = CommandResult<'UPDATE'>
-
-export type DeleteResult = CommandResult<'DELETE'>
-
-export type QueryResult<T = Record<string, unknown>> =
-  | QueryRows<T>
-  | CommandResult
 
 type ResolveQuery = (result: QueryResult) => void
 type RejectQuery = (err: Error) => void
@@ -151,28 +74,12 @@ interface PendingOp {
   start?: () => void
 }
 
-interface PreparedStatementEntry {
-  id: number
-  sql: string
-  params: ColumnInfo[]
-  columns: ColumnInfo[]
-  cached: boolean
-  lastUsedAt: number
-}
-
-type AnySocket = Socket | TLSSocket
 type SupportedAuthPlugin = 'mysql_native_password' | 'caching_sha2_password'
 
 const SUPPORTED_AUTH_PLUGINS = new Set<SupportedAuthPlugin>([
   'mysql_native_password',
   'caching_sha2_password'
 ])
-
-/* istanbul ignore next */
-function inferCommand(sql: string): string {
-  const match = sql.trim().match(/^([a-zA-Z]+)/)
-  return (match?.[1] ?? 'unknown').toUpperCase()
-}
 
 function buildQueryRows(
   rows: Record<string, unknown>[],
@@ -182,148 +89,6 @@ function buildQueryRows(
     columns: [...columns],
     count: rows.length
   }) as QueryRows
-}
-
-/* istanbul ignore next */
-function encodeDateTime(value: Date): Buffer {
-  if (Number.isNaN(value.getTime()))
-    throw new Error('Invalid Date cannot be used in SQL')
-
-  const year = value.getFullYear()
-  const month = value.getMonth() + 1
-  const day = value.getDate()
-  const hours = value.getHours()
-  const minutes = value.getMinutes()
-  const seconds = value.getSeconds()
-  const milliseconds = value.getMilliseconds()
-
-  if (hours === 0 && minutes === 0 && seconds === 0 && milliseconds === 0) {
-    const buffer = Buffer.alloc(5)
-    buffer[0] = 4
-    buffer.writeUInt16LE(year, 1)
-    buffer[3] = month
-    buffer[4] = day
-    return buffer
-  }
-
-  if (milliseconds === 0) {
-    const buffer = Buffer.alloc(8)
-    buffer[0] = 7
-    buffer.writeUInt16LE(year, 1)
-    buffer[3] = month
-    buffer[4] = day
-    buffer[5] = hours
-    buffer[6] = minutes
-    buffer[7] = seconds
-    return buffer
-  }
-
-  const buffer = Buffer.alloc(12)
-  buffer[0] = 11
-  buffer.writeUInt16LE(year, 1)
-  buffer[3] = month
-  buffer[4] = day
-  buffer[5] = hours
-  buffer[6] = minutes
-  buffer[7] = seconds
-  buffer.writeUInt32LE(milliseconds * 1000, 8)
-  return buffer
-}
-
-function getMysqlType(val: SqlPrimitive): number {
-  if (val === null || val === undefined) return Types.NULL
-  if (typeof val === 'boolean') return Types.TINY
-  if (typeof val === 'number' && !Number.isFinite(val)) {
-    throw new Error('Non-finite numbers cannot be used in SQL')
-  }
-  if (typeof val === 'number' && Number.isInteger(val)) {
-    if (!Number.isSafeInteger(val)) {
-      throw new Error('Unsafe integers cannot be used in SQL')
-    }
-
-    return val >= -0x80000000 && val <= 0x7fffffff ? Types.LONG : Types.LONGLONG
-  }
-  if (typeof val === 'number') return Types.DOUBLE
-  if (typeof val === 'bigint') return Types.LONGLONG
-  if (val instanceof Date) return Types.DATETIME
-  if (Buffer.isBuffer(val)) return Types.BLOB
-  return Types.VAR_STRING
-}
-
-function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
-  const buf = Buffer.alloc(values.length * 2)
-  values.forEach((v, i) => {
-    buf.writeUInt8(getMysqlType(v), i * 2)
-    buf.writeUInt8(0, i * 2 + 1) // unsigned flag = 0
-  })
-  return buf
-}
-
-function writeLengthEncodedIntInline(len: number): Buffer {
-  if (len < 0xfb) return Buffer.from([len])
-  if (len <= 0xffff) {
-    const b = Buffer.alloc(3)
-    b[0] = 0xfc
-    b.writeUInt16LE(len, 1)
-    return b
-  }
-  const b = Buffer.alloc(4)
-  b[0] = 0xfd
-  b[1] = len & 0xff
-  b[2] = (len >> 8) & 0xff
-  b[3] = (len >> 16) & 0xff
-  return b
-}
-
-/* istanbul ignore next */
-function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
-  const parts: Buffer[] = []
-  for (const val of values) {
-    if (val === null || val === undefined) continue
-
-    if (typeof val === 'boolean') {
-      const b = Buffer.alloc(1)
-      b[0] = val ? 1 : 0
-      parts.push(b)
-    } else if (typeof val === 'number' && Number.isInteger(val)) {
-      if (!Number.isSafeInteger(val)) {
-        throw new Error('Unsafe integers cannot be used in SQL')
-      }
-
-      const b =
-        val >= -0x80000000 && val <= 0x7fffffff
-          ? Buffer.alloc(4)
-          : Buffer.alloc(8)
-
-      if (b.length === 4) {
-        b.writeInt32LE(val, 0)
-      } else {
-        b.writeBigInt64LE(BigInt(val), 0)
-      }
-
-      parts.push(b)
-    } else if (typeof val === 'number') {
-      if (!Number.isFinite(val)) {
-        throw new Error('Non-finite numbers cannot be used in SQL')
-      }
-
-      const b = Buffer.alloc(8)
-      b.writeDoubleLE(val, 0)
-      parts.push(b)
-    } else if (typeof val === 'bigint') {
-      const b = Buffer.alloc(8)
-      b.writeBigInt64LE(val, 0)
-      parts.push(b)
-    } else if (val instanceof Date) {
-      parts.push(encodeDateTime(val))
-    } else if (Buffer.isBuffer(val)) {
-      parts.push(writeLengthEncodedIntInline(val.length), val)
-    } else {
-      const strBuf = Buffer.from(String(val), 'utf8')
-      parts.push(writeLengthEncodedIntInline(strBuf.length), strBuf)
-    }
-  }
-  return Buffer.concat(parts)
 }
 
 export class Connection extends EventEmitter {
@@ -342,7 +107,6 @@ export class Connection extends EventEmitter {
     event: K,
     listener: ConnectionEvents[K]
   ): this
-
   off(event: string, listener: (...args: unknown[]) => void): this
   off(event: string, listener: (...args: unknown[]) => void): this {
     return super.off(event, listener)
@@ -368,7 +132,7 @@ export class Connection extends EventEmitter {
 
   _socket: AnySocket | null = null
   private _parser: PacketParser = new PacketParser()
-  private _queue: PendingOp[] = []
+  private _queue = new FastQueue<PendingOp>()
   private _current: PendingOp | null = null
   private _connected = false
   private _closed = false
@@ -376,17 +140,23 @@ export class Connection extends EventEmitter {
   private _sequenceId = 0
   private _handshakeInfo: HandshakeInfo | null = null
   private _resolvedPassword: string | null = null
-  private readonly _preparedStatements = new Map<
-    string,
-    PreparedStatementEntry
-  >()
   private _statementClock = 0
   private _connectTimeout: ReturnType<typeof setTimeout> | null = null
   private _packetListener?: (pkt: Packet) => void
 
-  constructor(options: ConnectionOptions) {
+  private readonly _preparedCache: PreparedStatementCache
+
+  constructor(
+    optionsOrUrl: ConnectionOptions | string = {},
+    overrides: ConnectionOptions = {}
+  ) {
     super()
-    this.options = options
+    const resolved = resolveConnectionOptions(optionsOrUrl, overrides)
+    this.options = resolved
+    this._preparedCache = new PreparedStatementCache(
+      resolved.prepare !== false ? (resolved.maxStatements ?? 100) : 0,
+      (stmtId) => this._closeStmt(stmtId)
+    )
   }
 
   get connectionId(): number | undefined {
@@ -410,20 +180,15 @@ export class Connection extends EventEmitter {
     port?: number
     socketPath?: string
   }): AnySocket {
-    if (options.socketPath) {
-      return createConnection(options.socketPath)
-    }
-
-    return createConnection({
-      host: options.host ?? '127.0.0.1',
-      port: options.port ?? 3306
-    })
+    return createNetSocket(options)
   }
 
-  protected _createTlsSocket(
-    options: TlsConnectionOptions & { socket: AnySocket; host: string }
-  ): TLSSocket {
-    return createTlsConnection(options)
+  protected _createTlsSocket(options: {
+    socket: AnySocket
+    host: string
+    [key: string]: unknown
+  }): Promise<TLSSocket> {
+    return upgradeSocketToTls(options.socket, options as Parameters<typeof upgradeSocketToTls>[1])
   }
 
   /* istanbul ignore next */
@@ -447,7 +212,7 @@ export class Connection extends EventEmitter {
           )
         }
       }
-      this._parser.on('packet', this._packetListener)
+      this._parser.setOnPacket(this._packetListener)
 
       const timeoutMs = this.options.connectTimeout ?? 10_000
       this._connectTimeout = setTimeout(() => {
@@ -682,27 +447,18 @@ export class Connection extends EventEmitter {
 
       this._detachSocket(socket)
 
-      const tlsSocket = this._createTlsSocket({
+      this._createTlsSocket({
         ...sslOptions,
         socket,
         host,
-        servername: sslOptions.servername ?? host
+        servername: (sslOptions as { servername?: string }).servername ?? host
       })
-
-      const handleError = (err: Error) => {
-        tlsSocket.removeListener('secureConnect', handleSecureConnect)
-        reject(err)
-      }
-
-      const handleSecureConnect = () => {
-        tlsSocket.removeListener('error', handleError)
-        this._secure = true
-        this._attachSocket(tlsSocket)
-        resolve()
-      }
-
-      tlsSocket.once('error', handleError)
-      tlsSocket.once('secureConnect', handleSecureConnect)
+        .then((tlsSocket) => {
+          this._secure = true
+          this._attachSocket(tlsSocket)
+          resolve()
+        })
+        .catch(reject)
     })
   }
 
@@ -777,7 +533,6 @@ export class Connection extends EventEmitter {
 
     if (payload[0] === 0x01) {
       if (payload[1] === 0x03) {
-        // caching_sha2 fast-auth OK — wait for the final OK packet
         this._current = {
           state: 'auth_response',
           resolve: this._current!.resolve,
@@ -815,7 +570,7 @@ export class Connection extends EventEmitter {
     this._assertSupportedAuthPlugin(pluginName)
     offset = pluginEnd + 1
 
-    const newScramble = payload.subarray(offset, payload.length - 1) // strip null terminator
+    const newScramble = payload.subarray(offset, payload.length - 1)
 
     const authResponse =
       pluginName === 'caching_sha2_password'
@@ -833,6 +588,7 @@ export class Connection extends EventEmitter {
   private _handleAuthSwitch(packet: Packet): void {
     this._handleAuthResponse(packet)
   }
+
   private _handleCachingSha2Extra(packet: Packet): void {
     this._handleAuthResponse(packet)
   }
@@ -885,7 +641,7 @@ export class Connection extends EventEmitter {
         values.length > 0 ? 'prepared' : 'text'
 
       const emitQueryEvent = (
-        partial: Pick<QueryEvent, 'rowCount' | 'error'> = {}
+        partial: Partial<Pick<QueryEvent, 'rowCount' | 'error'>> = {}
       ) => {
         const error = partial.error
         this.emit('query', {
@@ -949,8 +705,7 @@ export class Connection extends EventEmitter {
     resolve: ResolveQuery,
     reject: RejectQuery
   ): void {
-    const sqlBuf = Buffer.from(sql, 'utf8')
-    const payload = Buffer.concat([Buffer.from([Commands.COM_QUERY]), sqlBuf])
+    const payload = buildQueryPayload(sql)
     this._sendPacket(payload)
     this._readQueryResult(sql, resolve, reject, false)
   }
@@ -975,9 +730,8 @@ export class Connection extends EventEmitter {
   private async _getPreparedStatement(
     sql: string
   ): Promise<PreparedStatementEntry> {
-    const cached =
-      this.options.prepare !== false && (this.options.maxStatements ?? 100) > 0
-    const existing = cached ? this._preparedStatements.get(sql) : undefined
+    const cached = this._preparedCache.enabled
+    const existing = cached ? this._preparedCache.get(sql) : undefined
 
     if (existing) {
       existing.lastUsedAt = ++this._statementClock
@@ -987,8 +741,7 @@ export class Connection extends EventEmitter {
     const prepared = await this._prepareStatement(sql, cached)
 
     if (cached) {
-      this._preparedStatements.set(sql, prepared)
-      this._evictPreparedStatementsIfNeeded(sql)
+      this._preparedCache.set(sql, prepared)
     }
 
     return prepared
@@ -1000,10 +753,7 @@ export class Connection extends EventEmitter {
     cached: boolean
   ): Promise<PreparedStatementEntry> {
     return new Promise((resolve, reject) => {
-      const preparePayload = Buffer.concat([
-        Buffer.from([Commands.COM_STMT_PREPARE]),
-        Buffer.from(sql, 'utf8')
-      ])
+      const preparePayload = buildPreparePayload(sql)
       this._sequenceId = 0
       this._sendPacket(preparePayload)
 
@@ -1086,26 +836,6 @@ export class Connection extends EventEmitter {
     })
   }
 
-  /* istanbul ignore next */
-  private _evictPreparedStatementsIfNeeded(currentSql: string): void {
-    const maxStatements = Math.max(1, this.options.maxStatements ?? 100)
-
-    while (this._preparedStatements.size > maxStatements) {
-      let candidate: PreparedStatementEntry | undefined
-      for (const [sql, entry] of this._preparedStatements) {
-        if (sql === currentSql) continue
-        if (!candidate || entry.lastUsedAt < candidate.lastUsedAt) {
-          candidate = entry
-        }
-      }
-
-      if (!candidate) return
-
-      this._preparedStatements.delete(candidate.sql)
-      this._closeStmt(candidate.id)
-    }
-  }
-
   private _executeStmt(
     sql: string,
     stmt: PreparedStatementEntry,
@@ -1114,28 +844,7 @@ export class Connection extends EventEmitter {
     reject: RejectQuery
   ): void {
     this._sequenceId = 0
-
-    const nullBitmapSize = Math.ceil(values.length / 8)
-    const nullBitmap = Buffer.alloc(nullBitmapSize, 0)
-    values.forEach((v, i) => {
-      if (v === null || v === undefined)
-        nullBitmap[Math.floor(i / 8)] |= 1 << (i % 8)
-    })
-
-    const stmtIdBuf = Buffer.alloc(4)
-    stmtIdBuf.writeUInt32LE(stmt.id, 0)
-
-    const payload = Buffer.concat([
-      Buffer.from([Commands.COM_STMT_EXECUTE]),
-      stmtIdBuf,
-      Buffer.from([0x00]),
-      Buffer.from([0x01, 0x00, 0x00, 0x00]),
-      nullBitmap,
-      Buffer.from([0x01]),
-      buildTypeBuffer(values),
-      buildValuesBuffer(values)
-    ])
-
+    const payload = buildExecutePayload(stmt.id, values)
     this._sendPacket(payload)
     this._readQueryResult(sql, resolve, reject, true, stmt)
   }
@@ -1151,6 +860,7 @@ export class Connection extends EventEmitter {
     type ResultState = 'field_count' | 'columns' | 'rows'
     let state: ResultState = 'field_count'
     const columns: ColumnInfo[] = []
+    let columnKeys: string[] | undefined
     const rows: Record<string, unknown>[] = []
 
     let fieldCount = 0
@@ -1188,6 +898,7 @@ export class Connection extends EventEmitter {
 
         if (isEof || isOk) {
           state = 'rows'
+          columnKeys = precomputeColumnKeys(columns)
           return
         }
 
@@ -1195,6 +906,7 @@ export class Connection extends EventEmitter {
 
         if (fieldCount > 0 && columns.length >= fieldCount) {
           state = 'rows'
+          columnKeys = precomputeColumnKeys(columns)
         }
         return
       }
@@ -1217,8 +929,8 @@ export class Connection extends EventEmitter {
         }
         rows.push(
           binary
-            ? decodeBinaryRow(payload, columns, this.options.types)
-            : decodeTextRow(payload, columns, this.options.types)
+            ? decodeBinaryRow(payload, columns, this.options.types, columnKeys)
+            : decodeTextRow(payload, columns, this.options.types, columnKeys)
         )
       }
     }
@@ -1228,14 +940,12 @@ export class Connection extends EventEmitter {
 
   private _closeStmt(stmtId: number): void {
     this._sequenceId = 0
-    const payload = Buffer.alloc(5)
-    payload[0] = Commands.COM_STMT_CLOSE
-    payload.writeUInt32LE(stmtId, 1)
+    const payload = buildClosePayload(stmtId)
     this._sendPacket(payload)
   }
 
   private _invalidatePreparedStatements(): void {
-    this._preparedStatements.clear()
+    this._preparedCache.clear()
   }
 
   private _rejectPending(err: Error): void {
@@ -1245,8 +955,10 @@ export class Connection extends EventEmitter {
       reject(err)
     }
 
-    const pending = this._queue.splice(0)
-    for (const op of pending) op.reject?.(err)
+    while (this._queue.length > 0) {
+      const op = this._queue.shift()!
+      op.reject?.(err)
+    }
   }
 
   private _finishCurrent(): void {
@@ -1271,7 +983,7 @@ export class Connection extends EventEmitter {
     return new Promise((resolve, reject) => {
       const start = () => {
         this._sequenceId = 0
-        this._sendPacket(Buffer.from([Commands.COM_PING]))
+        this._sendPacket(buildPingPayload())
         this._current!.handler = (packet: Packet) => {
           const { payload } = packet
           this._finishCurrent()
@@ -1343,6 +1055,7 @@ export class Connection extends EventEmitter {
     this._clearConnectTimeout()
     this._invalidatePreparedStatements()
     if (this._packetListener) {
+      this._parser.setOnPacket(undefined)
       this._parser.off('packet', this._packetListener)
       this._packetListener = undefined
     }

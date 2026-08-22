@@ -1,12 +1,5 @@
-export type SqlPrimitive =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | Date
-  | Buffer
+import type { SqlPrimitive } from '../types'
+import { escapeIdentifier } from './format'
 
 export interface ISqlFragment {
   readonly sql: string
@@ -19,25 +12,6 @@ export interface ISqlIdentifier {
 
 const SAFE_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_$.]*$/
 const SAFE_IDENTIFIER_PART_RE = /^[a-zA-Z_][a-zA-Z0-9_$]*$/
-
-function pad2(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-function pad4(value: number): string {
-  return String(value).padStart(4, '0')
-}
-
-export function formatDateTime(value: Date): string {
-  if (Number.isNaN(value.getTime()))
-    throw new Error('Invalid Date cannot be used in SQL')
-
-  return `${pad4(value.getFullYear())}-${pad2(value.getMonth() + 1)}-${pad2(
-    value.getDate()
-  )} ${pad2(value.getHours())}:${pad2(value.getMinutes())}:${pad2(
-    value.getSeconds()
-  )}`
-}
 
 export class SqlFragment implements ISqlFragment {
   readonly sql: string
@@ -54,8 +28,9 @@ export class SqlIdentifier implements ISqlIdentifier {
 
   constructor(raw: string) {
     const clean = raw.replace(/`/g, '')
-    if (!SAFE_IDENTIFIER_RE.test(clean))
+    if (!SAFE_IDENTIFIER_RE.test(clean)) {
       throw new Error(`Unsafe SQL identifier: ${raw}`)
+    }
 
     const parts = clean.split('.')
     const escapedParts: string[] = []
@@ -78,43 +53,6 @@ function normalizeValue(val: unknown): SqlPrimitive {
   if (Buffer.isBuffer(val)) return val
   if (typeof val === 'object' && val !== null) return JSON.stringify(val)
   return val as SqlPrimitive
-}
-
-export type EscapableValue =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | Date
-  | Buffer
-
-// Prefer bound parameters instead of using escapeValue() for dynamic input.
-export function escapeValue(val: EscapableValue): string {
-  if (val === null || val === undefined) return 'NULL'
-  if (typeof val === 'boolean') return String(Number(val))
-  if (typeof val === 'number') {
-    if (!isFinite(val))
-      throw new Error('Non-finite numbers cannot be used in SQL')
-    return String(val)
-  }
-  if (typeof val === 'bigint') return String(val)
-  if (val instanceof Date) return `'${formatDateTime(val)}'`
-  if (Buffer.isBuffer(val)) return `X'${val.toString('hex')}'`
-
-  return `'${String(val)
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\0/g, '\\0')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    // eslint-disable-next-line no-control-regex
-    .replace(/\x1a/g, '\\Z')}'`
-}
-
-export function escapeIdentifier(name: string): string {
-  return new SqlIdentifier(name).name
 }
 
 export type TemplateInterpolation =
@@ -144,7 +82,6 @@ export function buildQuery(
 
       if (val instanceof SqlFragment) {
         const fragSql = val.sql
-        // Treat "= ${sql([..])}" as an IN list to keep common dynamic filters concise.
         if (/^\s*\([\s?,]*\)\s*$/.test(fragSql) && /=\s*$/.test(text)) {
           text = text.replace(/=\s*$/, 'IN ')
         }
@@ -153,7 +90,6 @@ export function buildQuery(
       } else if (val instanceof SqlIdentifier) {
         text += val.name
       } else if (Array.isArray(val)) {
-        // Arrays automatically expand to "(?, ?, ...)" and switch trailing "=" to "IN".
         if (/=\s*$/.test(text)) {
           text = text.replace(/=\s*$/, 'IN ')
         }
@@ -178,7 +114,6 @@ export interface SqlHelper {
   (obj: Record<string, SqlPrimitive>, mode: 'update'): SqlFragment
   (arr: SqlPrimitive[]): SqlFragment
   identifier: (name: string) => SqlIdentifier
-  // Inserts trusted SQL as-is. Never pass user input here.
   unsafe: (rawSql: string) => SqlFragment
   fragment: (
     strings: TemplateStringsArray,
@@ -229,7 +164,6 @@ export function createSqlHelper(executeFn: unknown): SqlHelper {
     new SqlIdentifier(name)
 
   sqlHelper.unsafe = (rawSql: string): SqlFragment => {
-    console.warn('sql.unsafe() used — ensure this value is safe!')
     return new SqlFragment(rawSql, [])
   }
 

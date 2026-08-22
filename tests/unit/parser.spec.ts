@@ -1,7 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals'
 
-import { PacketParser } from '#/parser'
-import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '#/buffer'
+import { PacketParser } from '#/protocol/packet-parser'
+import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '#/protocol/buffer-writer'
 
 describe('PacketParser', () => {
   it('parses complete packets from one chunk', () => {
@@ -87,5 +87,27 @@ describe('PacketParser', () => {
       true
     )
     expect(received.payload.subarray(-4).equals(Buffer.from('tail'))).toBe(true)
+  })
+
+  it('supports constructor callback parameter', () => {
+    const onPacket = jest.fn()
+    const parser = new PacketParser(onPacket)
+
+    parser.push(buildPacket(Buffer.from('test'), 1))
+    expect(onPacket).toHaveBeenCalledWith({ sequenceId: 1, payload: Buffer.from('test') })
+  })
+
+  it('keeps remaining partial packet data buffered after parsing complete packet', () => {
+    const parser = new PacketParser()
+    const onPacket = jest.fn()
+    parser.on('packet', onPacket)
+
+    const fullPacket = buildPacket(Buffer.from('a'), 1)
+    const partialPacketHeader = Buffer.from([5, 0, 0]) // 3 of 4 header bytes
+
+    parser.push(Buffer.concat([fullPacket, partialPacketHeader]))
+    expect(onPacket).toHaveBeenCalledTimes(1)
+    parser.push(Buffer.concat([Buffer.from([0]), Buffer.from('hello')]))
+    expect(onPacket).toHaveBeenCalledTimes(2)
   })
 })

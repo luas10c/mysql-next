@@ -1,33 +1,43 @@
 import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls'
-import type { MysqlTypeParsers } from './packets'
-import {
-  Connection,
-  type QueryResult,
-  type QueryRows,
-  type CommandResult,
-  type SelectResult,
-  type InsertResult,
-  type UpdateResult,
-  type DeleteResult
-} from './connection'
-import { MySQLError } from './error'
-import { Pool, type PoolEvents } from './pool'
+import type { MysqlTypeParsers } from './types'
+import { Connection } from './connection/connection'
+import { MySQLError } from './errors/mysql-error'
+import { Pool } from './pool/pool'
+import type { PoolEvents } from './types'
 import {
   buildQuery,
   createSqlHelper,
   type SqlHelper,
   type TemplateInterpolation,
   type SqlFragment
-} from './sql'
+} from './template/builder'
+import { escapeValue, escapeIdentifier } from './template/format'
 import {
   withTransaction,
   withSavepoint,
   openTransaction,
   type TxHandle
-} from './transaction'
+} from './pool/transaction'
+import type {
+  ConnectionOptions,
+  PoolOptions,
+  PoolStats,
+  QueryResult,
+  QueryRows,
+  CommandResult,
+  SelectResult,
+  InsertResult,
+  UpdateResult,
+  DeleteResult,
+  SqlPrimitive
+} from './types'
 
-export type { SqlHelper } from './sql'
-export { escapeValue, escapeIdentifier } from './sql'
+import {
+  parseConnectionString,
+  resolvePoolOptions
+} from './utils/connection-string'
+export { parseConnectionString }
+export { escapeValue, escapeIdentifier } from './template/format'
 export {
   Connection,
   Pool,
@@ -48,46 +58,14 @@ export type {
   DeleteResult
 }
 export type SslOptions = boolean | TlsConnectionOptions
-export type { MysqlTypeParser, MysqlTypeParsers } from './packets'
-
-export interface ConnectionOptions {
-  host?: string
-  port?: number
-  socketPath?: string
-  user?: string
-  // A function is resolved lazily when a new connection is opened.
-  password?: string | (() => string | Promise<string>)
-  database?: string
-  connectTimeout?: number
-  ssl?: SslOptions
-  types?: MysqlTypeParsers
-  // When enabled, parameterized queries use server-side prepared statements.
-  prepare?: boolean
-  // Limits the number of cached prepared statements per connection.
-  maxStatements?: number
-}
-
-export interface PoolOptions extends ConnectionOptions {
-  max?: number
-  idleTimeout?: number
-  acquireTimeout?: number
-}
-
-export type SqlPrimitive =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | Date
-  | Buffer
-
-export interface PoolStats {
-  total: number
-  idle: number
-  waiting: number
-}
+export type {
+  MysqlTypeParser,
+  MysqlTypeParsers,
+  ConnectionOptions,
+  PoolOptions,
+  PoolStats,
+  SqlPrimitive
+} from './types'
 
 export interface TxSql extends BoundSql, TxHandle {}
 
@@ -103,9 +81,7 @@ export interface BoundSql extends SqlHelper {
 }
 
 export interface ReservedSql extends BoundSql {
-  // Returns the reserved connection to the pool after resetting its session.
   release(): void
-  // Alias for release() to match common resource cleanup patterns.
   end(): void
 }
 
@@ -117,12 +93,10 @@ export interface Sql extends SqlHelper {
 
   begin<T>(fn: (tx: BoundSql) => Promise<T>): Promise<T>
   begin(): Promise<TxSql>
-  // Reserves one pooled connection until release() or end() is called.
   reserve(): Promise<ReservedSql>
   readonly connections: PoolStats
   end(): Promise<void>
   destroy(): void
-  // Opens a dedicated connection that is not returned to the pool.
   connect(): Promise<BoundSql & { end(): Promise<void>; destroy(): void }>
 
   on<K extends keyof PoolEvents>(event: K, listener: PoolEvents[K]): this
@@ -135,7 +109,6 @@ function isTaggedTemplate(val: unknown): val is TemplateStringsArray {
 }
 
 function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
-  // Rebinds the SQL helper API to a specific connection or transaction scope.
   function execute<TResult = SelectResult>(
     strings: TemplateStringsArray,
     ...interpolations: TemplateInterpolation[]
@@ -188,63 +161,6 @@ function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
   }) as BoundSql
 }
 
-export function parseConnectionString(url: string): ConnectionOptions {
-  const parsed = new URL(url)
-
-  if (parsed.protocol !== 'mysql:') {
-    throw new Error(
-      `Unsupported protocol: ${parsed.protocol} (expected mysql:)`
-    )
-  }
-
-  const options: ConnectionOptions = {}
-
-  if (parsed.hostname) options.host = decodeURIComponent(parsed.hostname)
-  if (parsed.port) options.port = parseInt(parsed.port, 10)
-  if (parsed.username) options.user = decodeURIComponent(parsed.username)
-  if (parsed.password) options.password = decodeURIComponent(parsed.password)
-
-  const socketPath = parsed.searchParams.get('socketPath')
-  if (socketPath) options.socketPath = decodeURIComponent(socketPath)
-
-  const db = parsed.pathname.replace(/^\//, '')
-  if (db) options.database = decodeURIComponent(db)
-
-  const ct = parsed.searchParams.get('connectTimeout')
-  if (ct) options.connectTimeout = parseInt(ct, 10)
-
-  const ssl = parsed.searchParams.get('ssl')
-  if (ssl === 'true') options.ssl = true
-  if (ssl === 'false') options.ssl = false
-
-  const rejectUnauthorized = parsed.searchParams.get('rejectUnauthorized')
-  if (rejectUnauthorized === 'false') {
-    options.ssl = {
-      ...(options.ssl as TlsConnectionOptions | undefined),
-      rejectUnauthorized: false
-    }
-  }
-
-  return options
-}
-
-function resolveOptions(
-  optionsOrUrl: PoolOptions | string,
-  overrides: PoolOptions
-): PoolOptions {
-  if (typeof optionsOrUrl === 'string') {
-    return {
-      ...parseConnectionString(optionsOrUrl),
-      ...overrides
-    }
-  }
-
-  return {
-    ...optionsOrUrl,
-    ...overrides
-  }
-}
-
 function mysql(): Sql
 function mysql(options: PoolOptions): Sql
 function mysql(connectionString: string, options?: PoolOptions): Sql
@@ -252,7 +168,7 @@ function mysql(
   optionsOrUrl: PoolOptions | string = {},
   options: PoolOptions = {}
 ): Sql {
-  const resolved: PoolOptions = resolveOptions(optionsOrUrl, options)
+  const resolved: PoolOptions = resolvePoolOptions(optionsOrUrl, options)
   const pool = new Pool(resolved)
   const helper = createSqlHelper(null)
   const directConnections = new Set<Connection>()
@@ -299,13 +215,13 @@ function mysql(
 
     async begin<T>(fn?: (tx: BoundSql) => Promise<T>): Promise<T | TxSql> {
       if (fn) {
-        return pool.withConnection((conn) =>
+        return pool.withConnection((conn: Connection) =>
           withTransaction(conn, (c) =>
             fn(createBoundSql(c as Connection, helper))
           )
         )
       }
-      return pool.acquire().then(async (conn) => {
+      return pool.acquire().then(async (conn: Connection) => {
         const handle = await openTransaction(conn, () => pool.release(conn))
         const bound = createBoundSql(conn, helper)
         return Object.assign(bound, {

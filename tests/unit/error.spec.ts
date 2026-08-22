@@ -1,6 +1,6 @@
 import { describe, it, expect } from '@jest/globals'
 
-import { MySQLError } from '#/error'
+import { MySQLError } from '#/errors/mysql-error'
 
 describe('MySQLError', () => {
   it('formats mysql errors', () => {

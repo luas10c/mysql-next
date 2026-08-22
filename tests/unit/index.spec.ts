@@ -3,6 +3,7 @@ import { jest, afterEach, describe, it, expect } from '@jest/globals'
 import mysql, {
   Connection as ExportedConnection,
   Pool as ExportedPool,
+  MySQLError as ExportedMySQLError,
   buildQuery as exportedBuildQuery,
   escapeIdentifier,
   escapeValue,
@@ -40,6 +41,10 @@ describe('index api', () => {
       database: 'db',
       ssl: true
     })
+    expect(parseConnectionString('mysql://localhost:3306')).toMatchObject({
+      host: 'localhost',
+      port: 3306
+    })
     expect(parseConnectionString('mysql://localhost')).toMatchObject({
       host: 'localhost'
     })
@@ -72,6 +77,7 @@ describe('index api', () => {
   it('exports public helpers and rejects invalid protocols', () => {
     expect(ExportedConnection).toBe(Connection)
     expect(ExportedPool).toBe(Pool)
+    expect(ExportedMySQLError).toBeDefined()
     expect(typeof exportedBuildQuery).toBe('function')
     expect(typeof exportedWithTransaction).toBe('function')
     expect(typeof exportedWithSavepoint).toBe('function')

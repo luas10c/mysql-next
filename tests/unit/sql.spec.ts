@@ -1,13 +1,11 @@
-import { jest, describe, it, expect } from '@jest/globals'
+import { describe, it, expect } from '@jest/globals'
 import {
   SqlFragment,
   SqlIdentifier,
   buildQuery,
-  createSqlHelper,
-  escapeIdentifier,
-  escapeValue,
-  formatDateTime
-} from '#/sql'
+  createSqlHelper
+} from '#/template/builder'
+import { escapeIdentifier, escapeValue, formatDateTime } from '#/template/format'
 
 function tpl(strings: string[]): TemplateStringsArray {
   return Object.assign([...strings], {
@@ -106,7 +104,6 @@ describe('sql helpers', () => {
   })
 
   it('creates helper fragments for arrays and objects', () => {
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
     const sql = createSqlHelper(null)
 
     expect(sql([1, 2])).toEqual(new SqlFragment('(?, ?)', [1, 2]))
@@ -124,13 +121,10 @@ describe('sql helpers', () => {
 
     const unsafe = sql.unsafe('NOW()')
     expect(unsafe).toEqual(new SqlFragment('NOW()', []))
-    expect(warn).toHaveBeenCalled()
 
     expect(sql.identifier('users.id').name).toBe('`users`.`id`')
 
     const fragment = sql.fragment(tpl(['SELECT ', '']), 1)
     expect(fragment).toEqual(new SqlFragment('SELECT ?', [1]))
-
-    warn.mockRestore()
   })
 })

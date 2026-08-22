@@ -1,6 +1,6 @@
 import { describe, it, expect } from '@jest/globals'
 
-import { scrambleCachingSha2Password, scrambleNativePassword } from '#/util'
+import { scrambleCachingSha2Password, scrambleNativePassword } from '#/protocol/auth'
 
 describe('auth util', () => {
   it('returns empty buffers for empty passwords', () => {

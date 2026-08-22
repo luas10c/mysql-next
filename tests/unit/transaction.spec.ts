@@ -1,6 +1,6 @@
 import { jest, describe, it, expect } from '@jest/globals'
-import { openTransaction, withSavepoint, withTransaction } from '#/transaction'
-import type { Connection } from '#/connection'
+import { openTransaction, withSavepoint, withTransaction } from '#/pool/transaction'
+import type { Connection } from '#/connection/connection'
 
 interface QueryMockConnection {
   query: jest.Mock<(sql: string) => Promise<unknown>>

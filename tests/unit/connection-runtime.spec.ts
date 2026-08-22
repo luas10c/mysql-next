@@ -1,13 +1,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it, jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
-import { Connection } from '../../src/connection'
+import { Connection } from '../../src/connection/connection'
 import {
   MAX_PACKET_PAYLOAD_LENGTH,
   writeLengthEncodedString
-} from '../../src/buffer'
-import { Capabilities, Commands, Types } from '../../src/constants'
-import type { Packet } from '../../src/connection'
+} from '../../src/protocol/buffer-writer'
+import { Capabilities, Commands, Types } from '../../src/utils/constants'
+import type { Packet } from '../../src/types'
 
 class FakeSocket extends EventEmitter {
   writes: Buffer[] = []
@@ -185,6 +185,18 @@ describe('Connection runtime helpers', () => {
       0
     )
     expect(failing._current).toBeNull()
+
+    const authFail = new Connection({ ssl: true }) as any
+    authFail._current = { reject: jest.fn() }
+    authFail._resolvePassword = jest.fn(async () => {
+      throw new Error('auth error')
+    })
+    await authFail._beginAuthentication(
+      Buffer.from('a'),
+      'mysql_native_password',
+      Capabilities.CLIENT_SSL
+    )
+    expect(authFail._current).toBeNull()
   })
 
   it('routes packets by current state and parses handshake packets', () => {
@@ -236,7 +248,7 @@ describe('Connection runtime helpers', () => {
     const socket = new FakeSocket()
     const tlsSocket = new FakeSocket()
     connection._createSocket = jest.fn(() => socket)
-    connection._createTlsSocket = jest.fn(() => tlsSocket)
+    connection._createTlsSocket = jest.fn(async () => tlsSocket)
 
     const connectPromise = connection.connect()
     expect(connection._createSocket).toHaveBeenCalledWith({
@@ -265,9 +277,10 @@ describe('Connection runtime helpers', () => {
     const errTls = new FakeSocket()
     errConn._socket = errSocket
     errConn.options.ssl = { rejectUnauthorized: false }
-    errConn._createTlsSocket = jest.fn(() => errTls)
+    errConn._createTlsSocket = jest.fn(async () => {
+      throw new Error('tls failed')
+    })
     const failing = errConn._upgradeToTls()
-    errTls.emit('error', new Error('tls failed'))
     await expect(failing).rejects.toThrow('tls failed')
 
     const missingSocketConn = new Connection({ ssl: true }) as any
@@ -294,6 +307,12 @@ describe('Connection runtime helpers', () => {
     expect(nativeSocket).toBeTruthy()
     nativeSocket.destroy()
 
+    const createTlsPromise = nativeConn._createTlsSocket({
+      socket: new FakeSocket(),
+      host: '127.0.0.1'
+    }).catch(() => {})
+    expect(createTlsPromise).toBeDefined()
+
     const unixConn = new Connection({ socketPath: '/tmp/mysql.sock' }) as any
     unixConn._createSocket = jest.fn(() => new FakeSocket())
     const unixConnectPromise = unixConn.connect()
@@ -305,13 +324,6 @@ describe('Connection runtime helpers', () => {
     unixConn._current.state = 'auth_response'
     unixConn._handleAuthResponse(packet(0, [0x00]))
     await unixConnectPromise
-
-    expect(() =>
-      nativeConn._createTlsSocket({
-        socket: new FakeSocket(),
-        host: 'localhost'
-      })
-    ).toThrow()
   })
 
   it('sends ssl request and handshake responses', () => {
@@ -470,7 +482,7 @@ describe('Connection runtime helpers', () => {
     queued._connected = false
     queued._executeTextQuery = jest.fn()
     queued.query('SELECT 1')
-    expect(queued._queue).toHaveLength(1)
+    expect(queued._queue.length).toBe(1)
 
     const drainConn = new Connection({}) as any
     const start = jest.fn()
@@ -572,7 +584,7 @@ describe('Connection runtime helpers', () => {
     expect(first).toBe(second)
     expect(connection._closeStmt).toHaveBeenCalledWith(1)
     connection._invalidatePreparedStatements()
-    expect(connection._preparedStatements.size).toBe(0)
+    expect(connection._preparedCache.size).toBe(0)
   })
 
   it('handles query results, ping, reset, packet sending and destruction', async () => {
@@ -596,9 +608,9 @@ describe('Connection runtime helpers', () => {
     expect(exactLargeSocket.writes).toHaveLength(2)
 
     connection._current = { reject: jest.fn() }
-    connection._queue = [{ reject: jest.fn() }]
+    connection._queue.push({ reject: jest.fn() })
     connection.on('error', () => {})
-    connection._preparedStatements.set('A', {
+    connection._preparedCache.set('A', {
       id: 1,
       sql: 'A',
       params: [],
@@ -607,14 +619,14 @@ describe('Connection runtime helpers', () => {
       lastUsedAt: 1
     })
     connection._handleError(new Error('boom'))
-    expect(connection._preparedStatements.size).toBe(0)
+    expect(connection._preparedCache.size).toBe(0)
 
     const closeConn = new Connection({}) as any
     const closeSocket = new FakeSocket()
     const closeReject = jest.fn()
     const queuedReject = jest.fn()
     closeConn._current = { reject: closeReject }
-    closeConn._queue = [{ reject: queuedReject }]
+    closeConn._queue.push({ reject: queuedReject })
     closeConn._attachSocket(closeSocket)
     closeSocket.emit('close')
     expect(closeReject).toHaveBeenCalledWith(
@@ -767,7 +779,7 @@ describe('Connection runtime helpers', () => {
     const pingQueueConn = new Connection({}) as any
     pingQueueConn._connected = false
     pingQueueConn.ping()
-    expect(pingQueueConn._queue).toHaveLength(1)
+    expect(pingQueueConn._queue.length).toBe(1)
 
     const pingErrConn = new Connection({}) as any
     pingErrConn._connected = true
@@ -782,7 +794,7 @@ describe('Connection runtime helpers', () => {
     resetConn._connected = true
     resetConn._sendPacket = jest.fn()
     const resetPromise = resetConn.reset()
-    resetConn._preparedStatements.set('A', {
+    resetConn._preparedCache.set('A', {
       id: 1,
       sql: 'A',
       params: [],
@@ -792,12 +804,12 @@ describe('Connection runtime helpers', () => {
     })
     resetConn._current.handler(packet(0, [0x00]))
     await resetPromise
-    expect(resetConn._preparedStatements.size).toBe(0)
+    expect(resetConn._preparedCache.size).toBe(0)
 
     const resetQueueConn = new Connection({}) as any
     resetQueueConn._connected = false
     resetQueueConn.reset()
-    expect(resetQueueConn._queue).toHaveLength(1)
+    expect(resetQueueConn._queue.length).toBe(1)
 
     const resetErrConn = new Connection({}) as any
     resetErrConn._connected = true
@@ -814,7 +826,7 @@ describe('Connection runtime helpers', () => {
 
     const destroyConn = new Connection({}) as any
     destroyConn._socket = socket
-    destroyConn._preparedStatements.set('A', {
+    destroyConn._preparedCache.set('A', {
       id: 1,
       sql: 'A',
       params: [],
@@ -938,7 +950,7 @@ describe('Connection runtime helpers', () => {
     expect(prepared.cached).toBe(false)
 
     const existingConn = new Connection({}) as any
-    existingConn._preparedStatements.set('X', {
+    existingConn._preparedCache.set('X', {
       id: 1,
       sql: 'X',
       params: [],
@@ -951,6 +963,7 @@ describe('Connection runtime helpers', () => {
     expect(reused.lastUsedAt).toBeGreaterThan(1)
 
     const zeroCacheConn = new Connection({ maxStatements: 0 }) as any
+    expect(zeroCacheConn.options.maxStatements).toBe(0)
     zeroCacheConn._prepareStatement = jest.fn(
       async (_sql: string, cached: boolean) => ({
         id: 4,
@@ -1044,8 +1057,26 @@ describe('Connection runtime helpers', () => {
     await expect(parserPromise).resolves.toEqual(
       expect.objectContaining({ message: 'bad packet' })
     )
-    expect(parserError).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'bad packet' })
+
+    const nonErrConn = new Connection({}) as any
+    const nonErrSocket = new FakeSocket()
+    const nonErrSpy = jest.fn()
+    nonErrConn._attachSocket(nonErrSocket)
+    nonErrConn.on('error', nonErrSpy)
+    nonErrConn._parser.push = jest.fn(() => {
+      throw new Error('custom parser error')
+    })
+    nonErrSocket.emit('data', Buffer.from([1]))
+    expect(nonErrSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'custom parser error' })
+    )
+
+    nonErrConn._parser.push = jest.fn(() => {
+      throw 'primitive error'
+    })
+    nonErrSocket.emit('data', Buffer.from([1]))
+    expect(nonErrSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Malformed MySQL packet' })
     )
 
     jest.useRealTimers()

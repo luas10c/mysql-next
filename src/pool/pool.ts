@@ -1,76 +1,15 @@
-import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls'
 import { EventEmitter } from 'node:events'
-import type { MysqlTypeParsers } from './packets'
-import {
-  Connection,
-  type QueryEvent as ConnectionQueryEvent,
-  type QueryResult
-} from './connection'
-
-export type SqlPrimitive =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | Date
-  | Buffer
-
-export interface ConnectionOptions {
-  host?: string
-  port?: number
-  socketPath?: string
-  user?: string
-  password?: string | (() => string | Promise<string>)
-  database?: string
-  connectTimeout?: number
-  ssl?: boolean | TlsConnectionOptions
-  types?: MysqlTypeParsers
-  prepare?: boolean
-  maxStatements?: number
-}
-
-export interface PoolOptions extends ConnectionOptions {
-  max?: number
-  idleTimeout?: number
-  acquireTimeout?: number
-}
-
-export interface PoolStats {
-  total: number
-  idle: number
-  waiting: number
-}
-
-export type QueryEvent = ConnectionQueryEvent
-
-export interface ConnectEvent {
-  connectionId: number
-}
-
-export interface AcquireEvent {
-  connectionId: number
-  reused: boolean
-  duration: number
-}
-
-export interface ReleaseEvent {
-  connectionId: number
-}
-
-export interface DrainEvent {
-  stats: PoolStats
-}
-
-export interface PoolEvents {
-  connect: (event: ConnectEvent) => void
-  acquire: (event: AcquireEvent) => void
-  release: (event: ReleaseEvent) => void
-  query: (event: QueryEvent) => void
-  drain: (event: DrainEvent) => void
-  error: (error: Error) => void
-}
+import { Connection } from '../connection/connection'
+import { FastQueue } from './queue'
+import { resolvePoolOptions } from '../utils/connection-string'
+import type {
+  ConnectionOptions,
+  PoolOptions,
+  PoolStats,
+  PoolEvents,
+  QueryResult,
+  SqlPrimitive
+} from '../types'
 
 interface IdleEntry {
   conn: Connection
@@ -121,19 +60,23 @@ export class Pool extends EventEmitter {
   private readonly _acquireTimeout: number
 
   _active = new Set<Connection>()
-  private _idle: IdleEntry[] = []
+  private _idle = new FastQueue<IdleEntry>()
   private _resetting = new Set<Connection>()
-  private _waiting: Waiter[] = []
+  private _waiting = new FastQueue<Waiter>()
 
   _closed = false
 
-  constructor(options: PoolOptions) {
+  constructor(
+    optionsOrUrl: PoolOptions | string = {},
+    overrides: PoolOptions = {}
+  ) {
     super()
-    this.options = options
-    this._max = options.max ?? 10
-    this._idleTimeout = options.idleTimeout ?? 30_000
-    this._connectTimeout = options.connectTimeout ?? 10_000
-    this._acquireTimeout = options.acquireTimeout ?? 30_000
+    const resolved = resolvePoolOptions(optionsOrUrl, overrides)
+    this.options = resolved
+    this._max = resolved.max ?? 10
+    this._idleTimeout = resolved.idleTimeout ?? 30_000
+    this._connectTimeout = resolved.connectTimeout ?? 10_000
+    this._acquireTimeout = resolved.acquireTimeout ?? 30_000
   }
 
   async _createConnection(): Promise<Connection> {
@@ -179,13 +122,19 @@ export class Pool extends EventEmitter {
     if (this._closed) throw new Error('Pool is closed')
     const startedAt = Date.now()
 
-    for (const { conn } of this._idle) conn.socket?.ref()
+    for (const { conn } of this._idle.toArray()) {
+      conn.socket?.ref()
+    }
 
     while (this._idle.length > 0) {
       const { conn, timer } = this._idle.shift()!
       clearTimeout(timer)
-      try {
-        await conn.ping()
+
+      const isSocketOk =
+        !conn.socket ||
+        (!conn.socket.destroyed && conn.socket.writable !== false)
+
+      if (isSocketOk) {
         this._active.add(conn)
         ;(conn as Connection & { _acquireDuration?: number })._acquireDuration =
           Date.now() - startedAt
@@ -195,8 +144,8 @@ export class Pool extends EventEmitter {
           duration: Date.now() - startedAt
         })
         return conn
-      } catch {
-        continue
+      } else {
+        conn.destroy()
       }
     }
 
@@ -217,9 +166,10 @@ export class Pool extends EventEmitter {
     }
 
     return new Promise<Connection>((resolve, reject) => {
+      let waiterNode: ReturnType<typeof this._waiting.push> | null = null
+
       const timeout = setTimeout(() => {
-        const idx = this._waiting.indexOf(waiter)
-        if (idx !== -1) this._waiting.splice(idx, 1)
+        this._waiting.remove(waiterNode!)
         reject(new Error('Pool acquire timeout: no connection available'))
       }, this._acquireTimeout)
       timeout.unref()
@@ -240,7 +190,7 @@ export class Pool extends EventEmitter {
         reject,
         timeout
       }
-      this._waiting.push(waiter)
+      waiterNode = this._waiting.push(waiter)
     })
   }
 
@@ -250,7 +200,6 @@ export class Pool extends EventEmitter {
     this.emit('release', { connectionId })
 
     this._resetting.add(conn)
-
     void this._recycleConnection(conn)
   }
 
@@ -297,10 +246,15 @@ export class Pool extends EventEmitter {
   }
 
   private _removeIdle(conn: Connection): void {
-    const idx = this._idle.findIndex((e) => e.conn === conn)
+    const arr = this._idle.toArray()
+    const idx = arr.findIndex((e) => e.conn === conn)
     if (idx !== -1) {
-      clearTimeout(this._idle[idx].timer)
-      this._idle.splice(idx, 1)
+      clearTimeout(arr[idx].timer)
+      this._idle.clear()
+      arr.splice(idx, 1)
+      for (const item of arr) {
+        this._idle.push(item)
+      }
     }
   }
 
@@ -325,21 +279,24 @@ export class Pool extends EventEmitter {
   async end(): Promise<void> {
     this._closed = true
 
-    for (const { reject, timeout } of this._waiting) {
+    while (this._waiting.length > 0) {
+      const { reject, timeout } = this._waiting.shift()!
       clearTimeout(timeout)
       reject(new Error('Pool is closing'))
     }
-    this._waiting = []
+
+    const idleArr = this._idle.toArray()
+    this._idle.clear()
 
     const all: Connection[] = [
-      ...this._idle.map(({ conn, timer }) => {
+      ...idleArr.map(({ conn, timer }) => {
         clearTimeout(timer)
         return conn
       }),
       ...this._active,
       ...this._resetting
     ]
-    this._idle = []
+    this._idle.clear()
     this._active.clear()
     this._resetting.clear()
 
@@ -349,21 +306,24 @@ export class Pool extends EventEmitter {
   destroy(): void {
     this._closed = true
 
-    for (const { reject, timeout } of this._waiting) {
+    while (this._waiting.length > 0) {
+      const { reject, timeout } = this._waiting.shift()!
       clearTimeout(timeout)
       reject(new Error('Pool is closing'))
     }
-    this._waiting = []
+
+    const idleArr = this._idle.toArray()
+    this._idle.clear()
 
     const all: Connection[] = [
-      ...this._idle.map(({ conn, timer }) => {
+      ...idleArr.map(({ conn, timer }) => {
         clearTimeout(timer)
         return conn
       }),
       ...this._active,
       ...this._resetting
     ]
-    this._idle = []
+    this._idle.clear()
     this._active.clear()
     this._resetting.clear()
 

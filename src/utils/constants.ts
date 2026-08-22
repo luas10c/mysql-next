@@ -6,11 +6,11 @@ export const Commands = {
   COM_STMT_PREPARE: 0x16,
   COM_STMT_EXECUTE: 0x17,
   COM_STMT_CLOSE: 0x19
-}
+} as const
 
 export const ServerStatus = {
   SERVER_MORE_RESULTS_EXISTS: 0x0008
-}
+} as const
 
 export const Capabilities = {
   CLIENT_LONG_PASSWORD: 0x00000001,
@@ -61,7 +61,7 @@ export const Types = {
   VAR_STRING: 0xfd,
   STRING: 0xfe,
   GEOMETRY: 0xff
-}
+} as const
 
 export const FieldFlags = {
   NOT_NULL: 0x0001,
@@ -76,4 +76,4 @@ export const FieldFlags = {
   AUTO_INCREMENT: 0x0200,
   TIMESTAMP: 0x0400,
   SET: 0x0800
-}
+} as const
