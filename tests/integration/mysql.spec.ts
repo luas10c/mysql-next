@@ -33,7 +33,8 @@ describe('mysql integration', () => {
     try {
       const rows = await conn<{ value: number }[]>`SELECT 1 AS value`
       expect(rows[0]?.value).toBe(1)
-    } finally {
+    }
+    finally {
       await conn.end()
     }
   })
@@ -52,27 +53,40 @@ describe('mysql integration', () => {
         { id: number }[]
       >`SELECT CONNECTION_ID() AS id`
       expect(secondRows[0]?.id).toBe(firstRows[0]?.id)
-    } finally {
+    }
+    finally {
       second.release()
     }
   })
 
   it('resets session state before reusing a pooled connection', async () => {
-    const first = await sql.reserve()
-
-    await first`SET @integration_flag = 'stale'`
-    first.release()
-
-    const second = await sql.reserve()
+    const resetPool = mysql(databaseUrl, {
+      max: 1,
+      prepare: true,
+      resetOnRelease: true
+    })
 
     try {
-      const rows = await second<{ integration_flag: string | null }[]>`
-        SELECT @integration_flag AS integration_flag
-      `
+      const first = await resetPool.reserve()
 
-      expect(rows[0]?.integration_flag).toBeNull()
-    } finally {
-      second.release()
+      await first`SET @integration_flag = 'stale'`
+      first.release()
+
+      const second = await resetPool.reserve()
+
+      try {
+        const rows = await second<{ integration_flag: string | null }[]>`
+          SELECT @integration_flag AS integration_flag
+        `
+
+        expect(rows[0]?.integration_flag).toBeNull()
+      }
+      finally {
+        second.release()
+      }
+    }
+    finally {
+      await resetPool.end()
     }
   })
 

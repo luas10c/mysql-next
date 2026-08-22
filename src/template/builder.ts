@@ -27,12 +27,16 @@ export class SqlIdentifier implements ISqlIdentifier {
   readonly name: string
 
   constructor(raw: string) {
-    const clean = raw.replace(/`/g, '')
-    if (!SAFE_IDENTIFIER_RE.test(clean)) {
+    // Reject (never silently sanitize) identifiers containing quote characters.
+    if (raw.includes('`')) {
       throw new Error(`Unsafe SQL identifier: ${raw}`)
     }
 
-    const parts = clean.split('.')
+    if (!SAFE_IDENTIFIER_RE.test(raw)) {
+      throw new Error(`Unsafe SQL identifier: ${raw}`)
+    }
+
+    const parts = raw.split('.')
     const escapedParts: string[] = []
 
     for (const part of parts) {
@@ -55,12 +59,12 @@ function normalizeValue(val: unknown): SqlPrimitive {
   return val as SqlPrimitive
 }
 
-export type TemplateInterpolation =
-  | SqlPrimitive
-  | SqlFragment
-  | SqlIdentifier
-  | SqlPrimitive[]
-  | Record<string, SqlPrimitive>
+export type TemplateInterpolation
+  = | SqlPrimitive
+    | SqlFragment
+    | SqlIdentifier
+    | SqlPrimitive[]
+    | Record<string, SqlPrimitive>
 
 export interface BuiltQuery {
   text: string
@@ -87,9 +91,11 @@ export function buildQuery(
         }
         text += fragSql
         values.push(...val.values)
-      } else if (val instanceof SqlIdentifier) {
+      }
+      else if (val instanceof SqlIdentifier) {
         text += val.name
-      } else if (Array.isArray(val)) {
+      }
+      else if (Array.isArray(val)) {
         if (/=\s*$/.test(text)) {
           text = text.replace(/=\s*$/, 'IN ')
         }
@@ -99,7 +105,8 @@ export function buildQuery(
         }
         text += `(${val.map(() => '?').join(', ')})`
         values.push(...val.map(normalizeValue))
-      } else {
+      }
+      else {
         text += '?'
         values.push(normalizeValue(val))
       }

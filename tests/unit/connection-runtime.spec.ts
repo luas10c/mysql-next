@@ -1,23 +1,179 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it, jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
+import type { MockInstance } from 'jest-mock'
 import { Connection } from '../../src/connection/connection'
 import {
+  buildPacket,
   MAX_PACKET_PAYLOAD_LENGTH,
   writeLengthEncodedString
 } from '../../src/protocol/buffer-writer'
 import { Capabilities, Commands, Types } from '../../src/utils/constants'
 import type { Packet } from '../../src/types'
+import type { PreparedStatementEntry } from '../../src/pool/statement-cache'
+import type { AnySocket } from '../../src/connection/socket'
 
 class FakeSocket extends EventEmitter {
   writes: Buffer[] = []
   unref = jest.fn()
   ref = jest.fn()
   destroy = jest.fn()
+  destroyed = false
+  writable = true
+  setNoDelay = jest.fn()
   write(data: Buffer) {
     this.writes.push(data)
     return true
   }
+}
+
+/**
+ * A concrete function signature fused with Jest's mock introspection API
+ * (mock.calls, toHaveBeenCalled*, ...), keeping overrides fully typed
+ * without reaching for `any`.
+ */
+type Mockable<F extends (...args: never[]) => unknown> = F & MockInstance<F>
+
+/**
+ * Static view of the private connection internals exercised by these tests.
+ * `Omit` drops the tightly-typed private fields so they can be re-declared
+ * with test-double shapes (and exposes `_handleError` for direct calls),
+ * while every public member of Connection stays fully typed.
+ */
+type ConnTestDouble = Omit<
+  Connection,
+  | '_socket'
+  | '_parser'
+  | '_queue'
+  | '_preparedCache'
+  | '_current'
+  | '_handshakeInfo'
+  | '_connectTimeout'
+> & {
+  _socket: AnySocket | null
+  _parser: {
+    push(chunk: Buffer): void
+    emit(event: string | symbol, ...args: unknown[]): boolean
+  }
+  _queue: {
+    length: number
+    push(op: {
+      start?: () => void
+      reject?: (err: Error) => void
+    }): unknown
+    shift():
+      | { start?: () => void, reject?: (err: Error) => void }
+      | undefined
+  }
+  _preparedCache: {
+    set(sql: string, entry: PreparedStatementEntry): void
+    get(sql: string): PreparedStatementEntry | undefined
+    size: number
+  }
+  _current:
+    | {
+      state?: string
+      start?: () => void
+      handler?: ((packet: Packet) => void) | null
+      resolve?: ((value: unknown) => void) | null
+      reject?: ((error: Error) => void) | null
+    }
+    | null
+  _handshakeInfo:
+    | {
+      serverVersion?: string
+      connectionId?: number
+      scramble?: Buffer
+    }
+    | null
+  _connectTimeout: unknown
+
+  _poolId: number
+  _acquireDuration: number
+  _statementClock: number
+  _resolvedPassword: string | null
+  _secure: boolean
+  _connected: boolean
+  _closed: boolean
+
+  _handleError(err: Error): void
+
+  _attachSocket: Mockable<(socket: FakeSocket) => void>
+  _detachSocket: Mockable<(socket: FakeSocket) => void>
+  _getClientFlags(): number
+  _resolvePassword: Mockable<() => Promise<string>>
+  _beginAuthentication: Mockable<(
+    scramble: Buffer,
+    plugin: string,
+    capabilities: number
+  ) => Promise<void>>
+  _startTlsHandshake: Mockable<(scramble: Buffer, plugin: string) => void>
+  _upgradeToTls: Mockable<() => Promise<void>>
+  _sendSslRequest: Mockable<() => void>
+  _sendHandshakeResponse: Mockable<(scramble: Buffer, plugin: string) => void>
+  _sendPacket: Mockable<(payload: Buffer) => void>
+  _handlePacket: Mockable<(packet: Packet) => void>
+  _handleHandshakePacket: Mockable<(packet: Packet) => void>
+  _handleAuthResponse: Mockable<(packet: Packet) => void>
+  _handleAuthSwitch: Mockable<(packet: Packet) => void>
+  _handleCachingSha2Extra: Mockable<(packet: Packet) => void>
+  _handleAuthSwitchRequest: Mockable<(packet: Packet) => void>
+  _drainQueue: Mockable<() => void>
+  _finishCurrent: Mockable<() => void>
+  _executeTextQuery: Mockable<
+    (
+      sql: string,
+      resolve: (v: unknown) => void,
+      reject: (e: Error) => void
+    ) => void
+  >
+  _executePrepared: Mockable<
+    (
+      sql: string,
+      values: unknown[],
+      resolve: (v: unknown) => void,
+      reject: (e: Error) => void
+    ) => Promise<void>
+  >
+  _getPreparedStatement: Mockable<
+    (sql: string) => Promise<PreparedStatementEntry>
+  >
+  _prepareStatement: Mockable<
+    (sql: string, cached: boolean) => Promise<PreparedStatementEntry>
+  >
+  _executeStmt: Mockable<
+    (
+      sql: string,
+      stmt: { id: number, cached: boolean },
+      values: readonly unknown[],
+      resolve: (v: unknown) => void,
+      reject: (e: Error) => void
+    ) => void
+  >
+  _closeStmt: Mockable<(id: number) => void>
+  _invalidatePreparedStatements: Mockable<() => void>
+  _readQueryResult: Mockable<
+    (
+      sql: string,
+      resolve: (v: unknown) => void,
+      reject: (e: Error) => void,
+      binary: boolean,
+      stmt: PreparedStatementEntry | null
+    ) => void
+  >
+  _createSocket(opts: {
+    host?: string
+    port?: number
+    socketPath?: string
+  }): AnySocket
+  _createTlsSocket: Mockable<
+    (opts: Record<string, unknown>) => Promise<unknown>
+  >
+}
+
+/** FakeSocket satisfies the runtime surface used here, but not the full
+ * net.Socket/TLSSocket contract — bridge it once, explicitly. */
+function asSocket(fake: FakeSocket): AnySocket {
+  return fake as unknown as AnySocket
 }
 
 function packet(sequenceId: number, payload: number[] | Buffer): Packet {
@@ -74,7 +230,7 @@ function handshakePacket(
 
 describe('Connection runtime helpers', () => {
   it('handles event overloads, getters and socket attachment', () => {
-    const connection = new Connection({ database: 'db', ssl: true }) as any
+    const connection = new Connection({ database: 'db', ssl: true }) as unknown as ConnTestDouble
     const socket = new FakeSocket()
     const onQuery = jest.fn()
     const onClose = jest.fn()
@@ -114,7 +270,7 @@ describe('Connection runtime helpers', () => {
       password: 'secret',
       database: 'db',
       ssl: true
-    }) as any
+    }) as unknown as ConnTestDouble
     expect(await syncConnection._resolvePassword()).toBe('secret')
     expect(syncConnection._getClientFlags() & 0x00000800).toBeTruthy()
     expect(
@@ -126,15 +282,15 @@ describe('Connection runtime helpers', () => {
 
     const asyncConnection = new Connection({
       password: async () => 'token'
-    }) as any
+    }) as unknown as ConnTestDouble
     expect(await asyncConnection._resolvePassword()).toBe('token')
 
-    const plainConnection = new Connection({}) as any
+    const plainConnection = new Connection({}) as unknown as ConnTestDouble
     expect(plainConnection._getClientFlags() & 0x00000800).toBe(0)
   })
 
   it('starts authentication and handles ssl branches', async () => {
-    const connection = new Connection({ ssl: true }) as any
+    const connection = new Connection({ ssl: true }) as unknown as ConnTestDouble
     connection._current = { reject: jest.fn() }
     connection._resolvePassword = jest.fn(async () => 'secret')
     connection._startTlsHandshake = jest.fn()
@@ -154,7 +310,7 @@ describe('Connection runtime helpers', () => {
     )
     expect(connection._current).toBeNull()
 
-    const noSsl = new Connection({}) as any
+    const noSsl = new Connection({}) as unknown as ConnTestDouble
     noSsl._current = { reject: jest.fn() }
     noSsl._resolvePassword = jest.fn(async () => 'secret')
     noSsl._sendHandshakeResponse = jest.fn()
@@ -165,7 +321,7 @@ describe('Connection runtime helpers', () => {
     )
     expect(noSsl._sendHandshakeResponse).toHaveBeenCalled()
 
-    const unsupported = new Connection({}) as any
+    const unsupported = new Connection({}) as unknown as ConnTestDouble
     unsupported._current = { reject: jest.fn() }
     await unsupported._beginAuthentication(
       Buffer.from('a'),
@@ -174,7 +330,7 @@ describe('Connection runtime helpers', () => {
     )
     expect(unsupported._current).toBeNull()
 
-    const failing = new Connection({}) as any
+    const failing = new Connection({}) as unknown as ConnTestDouble
     failing._current = { reject: jest.fn() }
     failing._resolvePassword = jest.fn(async () => {
       throw new Error('bad password')
@@ -186,7 +342,7 @@ describe('Connection runtime helpers', () => {
     )
     expect(failing._current).toBeNull()
 
-    const authFail = new Connection({ ssl: true }) as any
+    const authFail = new Connection({ ssl: true }) as unknown as ConnTestDouble
     authFail._current = { reject: jest.fn() }
     authFail._resolvePassword = jest.fn(async () => {
       throw new Error('auth error')
@@ -200,7 +356,7 @@ describe('Connection runtime helpers', () => {
   })
 
   it('routes packets by current state and parses handshake packets', () => {
-    const connection = new Connection({}) as any
+    const connection = new Connection({}) as unknown as ConnTestDouble
     connection._handleHandshakePacket = jest.fn()
     connection._handleAuthResponse = jest.fn()
     connection._handleAuthSwitch = jest.fn()
@@ -220,22 +376,32 @@ describe('Connection runtime helpers', () => {
     expect(connection._handleAuthSwitch).toHaveBeenCalled()
     expect(connection._handleCachingSha2Extra).toHaveBeenCalled()
 
-    const errConn = new Connection({}) as any
+    const errConn = new Connection({}) as unknown as ConnTestDouble
     errConn._current = { reject: jest.fn() }
     errConn._handleHandshakePacket(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     expect(errConn._current.reject).toHaveBeenCalled()
 
-    const hsConn = new Connection({}) as any
+    const hsConn = new Connection({}) as unknown as ConnTestDouble
     hsConn._current = { reject: jest.fn() }
     hsConn._beginAuthentication = jest.fn()
     hsConn._handleHandshakePacket(packet(0, handshakePacket()))
-    expect(hsConn._handshakeInfo.serverVersion).toBe('8.0.0')
+    expect(hsConn._handshakeInfo!.serverVersion).toBe('8.0.0')
     expect(hsConn._beginAuthentication).toHaveBeenCalled()
 
     expect(() =>
       hsConn._handleHandshakePacket(packet(0, Buffer.from([0x0a, 0x31])))
+    ).toThrow('Malformed handshake packet')
+
+    const truncatedConn = new Connection({}) as unknown as ConnTestDouble
+    truncatedConn._current = { reject: jest.fn() }
+    truncatedConn._beginAuthentication = jest.fn()
+    const validHandshake = handshakePacket()
+    // Truncate the packet right before the auth-plugin-data part
+    const truncated = validHandshake.subarray(0, validHandshake.length - 20)
+    expect(() =>
+      truncatedConn._handleHandshakePacket(packet(0, truncated))
     ).toThrow('Malformed handshake packet')
   })
 
@@ -244,10 +410,10 @@ describe('Connection runtime helpers', () => {
       host: 'db',
       port: 3307,
       ssl: true
-    }) as any
+    }) as unknown as ConnTestDouble
     const socket = new FakeSocket()
     const tlsSocket = new FakeSocket()
-    connection._createSocket = jest.fn(() => socket)
+    connection._createSocket = jest.fn(() => asSocket(socket))
     connection._createTlsSocket = jest.fn(async () => tlsSocket)
 
     const connectPromise = connection.connect()
@@ -257,11 +423,11 @@ describe('Connection runtime helpers', () => {
       socketPath: undefined
     })
     expect(connection.socket).toBe(socket)
-    expect(connection._current.state).toBe('handshake')
+    expect(connection._current!.state).toBe('handshake')
     connection._handlePacket = jest.fn()
-    connection._parser.emit('packet', packet(0, [0x00]))
+    connection._parser.push(buildPacket(Buffer.from([0x00]), 0))
     expect(connection._handlePacket).toHaveBeenCalled()
-    connection._current.state = 'auth_response'
+    connection._current!.state = 'auth_response'
     connection._handleAuthResponse(packet(0, [0x00]))
     await connectPromise
     expect(connection._connectTimeout).toBeNull()
@@ -272,10 +438,9 @@ describe('Connection runtime helpers', () => {
     expect(connection.isSecure).toBe(true)
     expect(connection.socket).toBe(tlsSocket)
 
-    const errConn = new Connection({ ssl: true }) as any
+    const errConn = new Connection({ ssl: true }) as unknown as ConnTestDouble
     const errSocket = new FakeSocket()
-    const errTls = new FakeSocket()
-    errConn._socket = errSocket
+    errConn._socket = asSocket(errSocket)
     errConn.options.ssl = { rejectUnauthorized: false }
     errConn._createTlsSocket = jest.fn(async () => {
       throw new Error('tls failed')
@@ -283,14 +448,14 @@ describe('Connection runtime helpers', () => {
     const failing = errConn._upgradeToTls()
     await expect(failing).rejects.toThrow('tls failed')
 
-    const missingSocketConn = new Connection({ ssl: true }) as any
+    const missingSocketConn = new Connection({ ssl: true }) as unknown as ConnTestDouble
     await expect(missingSocketConn._upgradeToTls()).rejects.toThrow(
       'Socket not initialized for TLS upgrade'
     )
 
-    const duplicateConn = new Connection({}) as any
+    const duplicateConn = new Connection({}) as unknown as ConnTestDouble
     const duplicateSocket = new FakeSocket()
-    duplicateConn._createSocket = jest.fn(() => duplicateSocket)
+    duplicateConn._createSocket = jest.fn(() => asSocket(duplicateSocket))
     const firstConnect = duplicateConn.connect().catch(() => undefined)
     await expect(duplicateConn.connect()).rejects.toThrow(
       'Connection is already connecting or connected'
@@ -299,7 +464,7 @@ describe('Connection runtime helpers', () => {
     duplicateSocket.emit('close')
     await firstConnect
 
-    const nativeConn = new Connection({}) as any
+    const nativeConn = new Connection({}) as unknown as ConnTestDouble
     const nativeSocket = nativeConn._createSocket({
       host: '127.0.0.1',
       port: 65535
@@ -313,15 +478,15 @@ describe('Connection runtime helpers', () => {
     }).catch(() => {})
     expect(createTlsPromise).toBeDefined()
 
-    const unixConn = new Connection({ socketPath: '/tmp/mysql.sock' }) as any
-    unixConn._createSocket = jest.fn(() => new FakeSocket())
+    const unixConn = new Connection({ socketPath: '/tmp/mysql.sock' }) as unknown as ConnTestDouble
+    unixConn._createSocket = jest.fn(() => asSocket(new FakeSocket()))
     const unixConnectPromise = unixConn.connect()
     expect(unixConn._createSocket).toHaveBeenCalledWith({
       host: '127.0.0.1',
       port: 3306,
       socketPath: '/tmp/mysql.sock'
     })
-    unixConn._current.state = 'auth_response'
+    unixConn._current!.state = 'auth_response'
     unixConn._handleAuthResponse(packet(0, [0x00]))
     await unixConnectPromise
   })
@@ -331,7 +496,7 @@ describe('Connection runtime helpers', () => {
       user: 'root',
       database: 'db',
       ssl: true
-    }) as any
+    }) as unknown as ConnTestDouble
     connection._sendPacket = jest.fn()
     connection._current = { resolve: jest.fn(), reject: jest.fn() }
     connection._resolvedPassword = 'secret'
@@ -345,11 +510,11 @@ describe('Connection runtime helpers', () => {
       'mysql_native_password'
     )
     expect(connection._sendPacket).toHaveBeenCalled()
-    expect(connection._current.state).toBe('auth_response')
+    expect(connection._current!.state).toBe('auth_response')
   })
 
   it('handles tls handshake start failure path', async () => {
-    const connection = new Connection({ ssl: true }) as any
+    const connection = new Connection({ ssl: true }) as unknown as ConnTestDouble
     connection._current = { reject: jest.fn() }
     connection._sendSslRequest = jest.fn()
     connection._upgradeToTls = jest.fn(async () => {
@@ -361,7 +526,7 @@ describe('Connection runtime helpers', () => {
     await Promise.resolve()
     expect(connection._current).toBeNull()
 
-    const okConn = new Connection({ ssl: true }) as any
+    const okConn = new Connection({ ssl: true }) as unknown as ConnTestDouble
     okConn._current = { reject: jest.fn() }
     okConn._sendSslRequest = jest.fn()
     okConn._upgradeToTls = jest.fn(async () => undefined)
@@ -372,13 +537,15 @@ describe('Connection runtime helpers', () => {
   })
 
   it('handles auth responses, switches and caching_sha2 full auth', () => {
-    const connection = new Connection({ password: 'secret' }) as any
+    const connection = new Connection({ password: 'secret' }) as unknown as ConnTestDouble
     const resolve = jest.fn()
     const reject = jest.fn()
     connection._current = { resolve, reject }
     connection._drainQueue = jest.fn()
     connection._handleAuthResponse(packet(0, [0x00]))
     expect(resolve).toHaveBeenCalled()
+    // Password must be wiped from memory once the handshake completes.
+    expect(connection._resolvedPassword).toBeNull()
 
     connection._current = { resolve: jest.fn(), reject }
     connection._handleAuthResponse(
@@ -386,7 +553,7 @@ describe('Connection runtime helpers', () => {
     )
     expect(reject).toHaveBeenCalled()
 
-    const switchConn = new Connection({ password: 'secret' }) as any
+    const switchConn = new Connection({ password: 'secret' }) as unknown as ConnTestDouble
     switchConn._current = { resolve: jest.fn(), reject: jest.fn() }
     switchConn._sendPacket = jest.fn()
     switchConn._resolvedPassword = 'secret'
@@ -402,14 +569,14 @@ describe('Connection runtime helpers', () => {
     )
     expect(switchConn._sendPacket).toHaveBeenCalled()
 
-    const cacheConn = new Connection({ password: 'secret' }) as any
+    const cacheConn = new Connection({ password: 'secret' }) as unknown as ConnTestDouble
     const cacheReject = jest.fn()
     cacheConn._current = { resolve: jest.fn(), reject: cacheReject }
     cacheConn._sendPacket = jest.fn()
     cacheConn._resolvedPassword = 'secret'
     cacheConn._handshakeInfo = { scramble: Buffer.from('12345678901234567890') }
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x03]))
-    expect(cacheConn._current.state).toBe('auth_response')
+    expect(cacheConn._current!.state).toBe('auth_response')
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x04]))
     expect(cacheConn._sendPacket).not.toHaveBeenCalled()
     expect(cacheConn._current).toBeNull()
@@ -419,7 +586,7 @@ describe('Connection runtime helpers', () => {
       })
     )
 
-    const secureCacheConn = new Connection({ password: 'secret' }) as any
+    const secureCacheConn = new Connection({ password: 'secret' }) as unknown as ConnTestDouble
     secureCacheConn._current = { resolve: jest.fn(), reject: jest.fn() }
     secureCacheConn._sendPacket = jest.fn()
     secureCacheConn._resolvedPassword = 'secret'
@@ -454,7 +621,7 @@ describe('Connection runtime helpers', () => {
   })
 
   it('queues and executes queries using text or prepared paths', async () => {
-    const connection = new Connection({}) as any
+    const connection = new Connection({}) as unknown as ConnTestDouble
     connection._connected = true
     connection._executeTextQuery = jest.fn(
       (_sql: string, resolve: (v: unknown) => void) => {
@@ -478,19 +645,19 @@ describe('Connection runtime helpers', () => {
     const preparedResult = await connection.query('SELECT ?', [1])
     expect(preparedResult).toEqual({ count: 1 })
 
-    const queued = new Connection({}) as any
+    const queued = new Connection({}) as unknown as ConnTestDouble
     queued._connected = false
     queued._executeTextQuery = jest.fn()
     queued.query('SELECT 1')
     expect(queued._queue.length).toBe(1)
 
-    const drainConn = new Connection({}) as any
+    const drainConn = new Connection({}) as unknown as ConnTestDouble
     const start = jest.fn()
     drainConn._queue.push({ start })
     drainConn._drainQueue()
     expect(start).toHaveBeenCalled()
 
-    const rejecting = new Connection({}) as any
+    const rejecting = new Connection({}) as unknown as ConnTestDouble
     rejecting._connected = true
     const event = jest.fn()
     rejecting.on('query', event)
@@ -511,7 +678,7 @@ describe('Connection runtime helpers', () => {
   })
 
   it('sends text queries, stmt execute packets and closes statements', () => {
-    const connection = new Connection({}) as any
+    const connection = new Connection({}) as unknown as ConnTestDouble
     connection._sendPacket = jest.fn()
     connection._readQueryResult = jest.fn()
     connection._executeTextQuery('SELECT 1', jest.fn(), jest.fn())
@@ -564,7 +731,7 @@ describe('Connection runtime helpers', () => {
   })
 
   it('reuses and invalidates prepared statements', async () => {
-    const connection = new Connection({ maxStatements: 1 }) as any
+    const connection = new Connection({ maxStatements: 1 }) as unknown as ConnTestDouble
     connection._prepareStatement = jest.fn(
       async (sql: string, cached: boolean) => ({
         id: sql === 'A' ? 1 : 2,
@@ -588,22 +755,27 @@ describe('Connection runtime helpers', () => {
   })
 
   it('handles query results, ping, reset, packet sending and destruction', async () => {
-    const connection = new Connection({}) as any
+    const connection = new Connection({}) as unknown as ConnTestDouble
     const socket = new FakeSocket()
-    connection._socket = socket
+    connection._socket = asSocket(socket)
     connection._current = { handler: jest.fn() }
     connection._sendPacket(Buffer.from([1, 2]))
     expect(socket.writes).toHaveLength(1)
 
-    const largeSendConn = new Connection({}) as any
+    const noSocketConn = new Connection({}) as unknown as ConnTestDouble
+    expect(() => noSocketConn._sendPacket(Buffer.from([1]))).toThrow(
+      'Socket is not connected'
+    )
+
+    const largeSendConn = new Connection({}) as unknown as ConnTestDouble
     const largeSocket = new FakeSocket()
-    largeSendConn._socket = largeSocket
+    largeSendConn._socket = asSocket(largeSocket)
     largeSendConn._sendPacket(Buffer.alloc(MAX_PACKET_PAYLOAD_LENGTH + 5, 1))
     expect(largeSocket.writes).toHaveLength(2)
 
-    const exactLargeConn = new Connection({}) as any
+    const exactLargeConn = new Connection({}) as unknown as ConnTestDouble
     const exactLargeSocket = new FakeSocket()
-    exactLargeConn._socket = exactLargeSocket
+    exactLargeConn._socket = asSocket(exactLargeSocket)
     exactLargeConn._sendPacket(Buffer.alloc(MAX_PACKET_PAYLOAD_LENGTH, 1))
     expect(exactLargeSocket.writes).toHaveLength(2)
 
@@ -621,7 +793,7 @@ describe('Connection runtime helpers', () => {
     connection._handleError(new Error('boom'))
     expect(connection._preparedCache.size).toBe(0)
 
-    const closeConn = new Connection({}) as any
+    const closeConn = new Connection({}) as unknown as ConnTestDouble
     const closeSocket = new FakeSocket()
     const closeReject = jest.fn()
     const queuedReject = jest.fn()
@@ -636,24 +808,24 @@ describe('Connection runtime helpers', () => {
       expect.objectContaining({ message: 'Connection closed' })
     )
 
-    const noErrorListenerConn = new Connection({}) as any
+    const noErrorListenerConn = new Connection({}) as unknown as ConnTestDouble
     expect(() =>
       noErrorListenerConn._handleError(new Error('boom'))
     ).not.toThrow()
 
-    const finishConn = new Connection({}) as any
+    const finishConn = new Connection({}) as unknown as ConnTestDouble
     finishConn._drainQueue = jest.fn()
     finishConn._current = {}
     finishConn._finishCurrent()
     expect(finishConn._current).toBeNull()
 
-    const resultConn = new Connection({}) as any
+    const resultConn = new Connection({}) as unknown as ConnTestDouble
     resultConn._current = { handler: null }
     resultConn._finishCurrent = jest.fn()
     const rowsResolve = jest.fn()
     resultConn._readQueryResult('SELECT 1', rowsResolve, jest.fn(), false, null)
-    resultConn._current.handler(packet(0, [1]))
-    resultConn._current.handler(
+    resultConn._current!.handler!(packet(0, [1]))
+    resultConn._current!.handler!(
       packet(1, [
         0x03,
         0x64,
@@ -679,46 +851,46 @@ describe('Connection runtime helpers', () => {
         0
       ])
     )
-    resultConn._current.handler(packet(2, [0xfe]))
-    resultConn._current.handler(packet(3, [1, 49]))
-    resultConn._current.handler(packet(4, [0xfe]))
+    resultConn._current!.handler!(packet(2, [0xfe]))
+    resultConn._current!.handler!(packet(3, [1, 49]))
+    resultConn._current!.handler!(packet(4, [0xfe]))
     expect(rowsResolve).toHaveBeenCalled()
 
-    const errorConn = new Connection({}) as any
+    const errorConn = new Connection({}) as unknown as ConnTestDouble
     errorConn._current = { handler: null }
     errorConn._finishCurrent = jest.fn()
     const reject = jest.fn()
     errorConn._readQueryResult('SELECT 1', jest.fn(), reject, false, null)
-    errorConn._current.handler(
+    errorConn._current!.handler!(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     expect(reject).toHaveBeenCalled()
 
-    const rowErrConn = new Connection({}) as any
+    const rowErrConn = new Connection({}) as unknown as ConnTestDouble
     rowErrConn._current = { handler: null }
     rowErrConn._finishCurrent = jest.fn()
     const rowReject = jest.fn()
     rowErrConn._readQueryResult('SELECT 1', jest.fn(), rowReject, false, null)
-    rowErrConn._current.handler(packet(0, [1]))
-    rowErrConn._current.handler(packet(1, columnDef(Types.LONG, 'a')))
-    rowErrConn._current.handler(packet(2, [0xfe]))
-    rowErrConn._current.handler(
+    rowErrConn._current!.handler!(packet(0, [1]))
+    rowErrConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
+    rowErrConn._current!.handler!(packet(2, [0xfe]))
+    rowErrConn._current!.handler!(
       packet(3, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     expect(rowReject).toHaveBeenCalled()
 
-    const colOkConn = new Connection({}) as any
+    const colOkConn = new Connection({}) as unknown as ConnTestDouble
     colOkConn._current = { handler: null }
     colOkConn._finishCurrent = jest.fn()
     const colResolve = jest.fn()
     colOkConn._readQueryResult('SELECT 1', colResolve, jest.fn(), false, null)
-    colOkConn._current.handler(packet(0, [1]))
-    colOkConn._current.handler(packet(1, columnDef(Types.LONG, 'a')))
-    colOkConn._current.handler(packet(2, [1, 49]))
-    colOkConn._current.handler(packet(3, [0x00]))
+    colOkConn._current!.handler!(packet(0, [1]))
+    colOkConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
+    colOkConn._current!.handler!(packet(2, [1, 49]))
+    colOkConn._current!.handler!(packet(3, [0x00]))
     expect(colResolve).toHaveBeenCalled()
 
-    const colEofConn = new Connection({}) as any
+    const colEofConn = new Connection({}) as unknown as ConnTestDouble
     colEofConn._current = { handler: null }
     colEofConn._finishCurrent = jest.fn()
     const colEofResolve = jest.fn()
@@ -729,12 +901,12 @@ describe('Connection runtime helpers', () => {
       false,
       null
     )
-    colEofConn._current.handler(packet(0, [1]))
-    colEofConn._current.handler(packet(1, [0xfe]))
-    colEofConn._current.handler(packet(2, [0xfe]))
+    colEofConn._current!.handler!(packet(0, [1]))
+    colEofConn._current!.handler!(packet(1, [0xfe]))
+    colEofConn._current!.handler!(packet(2, [0xfe]))
     expect(colEofResolve).toHaveBeenCalled()
 
-    const colStateConn = new Connection({}) as any
+    const colStateConn = new Connection({}) as unknown as ConnTestDouble
     colStateConn._current = { handler: null }
     colStateConn._finishCurrent = jest.fn()
     const colStateResolve = jest.fn()
@@ -745,12 +917,12 @@ describe('Connection runtime helpers', () => {
       false,
       null
     )
-    colStateConn._current.handler(packet(0, [1]))
-    colStateConn._current.handler(packet(1, columnDef(Types.LONG, 'a')))
-    colStateConn._current.handler(packet(2, [0x00]))
+    colStateConn._current!.handler!(packet(0, [1]))
+    colStateConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
+    colStateConn._current!.handler!(packet(2, [0x00]))
     expect(colStateResolve).toHaveBeenCalled()
 
-    const okConn = new Connection({}) as any
+    const okConn = new Connection({}) as unknown as ConnTestDouble
     okConn._current = { handler: null }
     okConn._finishCurrent = jest.fn()
     okConn._closeStmt = jest.fn()
@@ -760,37 +932,37 @@ describe('Connection runtime helpers', () => {
       okResolve,
       jest.fn(),
       true,
-      { id: 1, cached: false }
+      { id: 1, sql: 'INSERT', params: [], columns: [], cached: false, lastUsedAt: 1 }
     )
-    okConn._current.handler(
+    okConn._current!.handler!(
       packet(0, [0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
     expect(okResolve).toHaveBeenCalledWith(
       expect.objectContaining({ command: 'INSERT' })
     )
 
-    const pingConn = new Connection({}) as any
+    const pingConn = new Connection({}) as unknown as ConnTestDouble
     pingConn._connected = true
     pingConn._sendPacket = jest.fn()
     const pingPromise = pingConn.ping()
-    pingConn._current.handler(packet(0, [0x00]))
+    pingConn._current!.handler!(packet(0, [0x00]))
     await pingPromise
 
-    const pingQueueConn = new Connection({}) as any
+    const pingQueueConn = new Connection({}) as unknown as ConnTestDouble
     pingQueueConn._connected = false
     pingQueueConn.ping()
     expect(pingQueueConn._queue.length).toBe(1)
 
-    const pingErrConn = new Connection({}) as any
+    const pingErrConn = new Connection({}) as unknown as ConnTestDouble
     pingErrConn._connected = true
     pingErrConn._sendPacket = jest.fn()
     const pingErr = pingErrConn.ping()
-    pingErrConn._current.handler(
+    pingErrConn._current!.handler!(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     await expect(pingErr).rejects.toBeInstanceOf(Error)
 
-    const resetConn = new Connection({}) as any
+    const resetConn = new Connection({}) as unknown as ConnTestDouble
     resetConn._connected = true
     resetConn._sendPacket = jest.fn()
     const resetPromise = resetConn.reset()
@@ -802,30 +974,65 @@ describe('Connection runtime helpers', () => {
       cached: true,
       lastUsedAt: 1
     })
-    resetConn._current.handler(packet(0, [0x00]))
+    resetConn._current!.handler!(packet(0, [0x00]))
     await resetPromise
     expect(resetConn._preparedCache.size).toBe(0)
 
-    const resetQueueConn = new Connection({}) as any
+    const resetQueueConn = new Connection({}) as unknown as ConnTestDouble
     resetQueueConn._connected = false
     resetQueueConn.reset()
     expect(resetQueueConn._queue.length).toBe(1)
 
-    const resetErrConn = new Connection({}) as any
+    const resetErrConn = new Connection({}) as unknown as ConnTestDouble
     resetErrConn._connected = true
     resetErrConn._sendPacket = jest.fn()
     const resetErr = resetErrConn.reset()
-    resetErrConn._current.handler(
+    resetErrConn._current!.handler!(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     await expect(resetErr).rejects.toBeInstanceOf(Error)
 
-    const endNoSocket = new Connection({}) as any
+    const endNoSocket = new Connection({}) as unknown as ConnTestDouble
     await endNoSocket.end()
     expect(endNoSocket._closed).toBe(true)
 
-    const destroyConn = new Connection({}) as any
-    destroyConn._socket = socket
+    // Ops on a closed connection must reject fast instead of hanging in the
+    // queue forever (no socket = no 'close' event to flush it).
+    const closedConn = new Connection({}) as unknown as ConnTestDouble
+    closedConn.destroy()
+    await expect(closedConn.query('SELECT 1')).rejects.toThrow(
+      'Connection is closed'
+    )
+    await expect(closedConn.ping()).rejects.toThrow('Connection is closed')
+    await expect(closedConn.reset()).rejects.toThrow('Connection is closed')
+
+    const quitConn = new Connection({}) as unknown as ConnTestDouble
+    const quitSocket = new FakeSocket()
+    quitConn._socket = asSocket(quitSocket)
+    await quitConn.end()
+    // _sendPacket frames the 1-byte COM_QUIT payload behind the 4-byte header.
+    expect(quitSocket.writes[0].subarray(4)).toEqual(
+      Buffer.from([Commands.COM_QUIT])
+    )
+    expect(quitSocket.destroy).toHaveBeenCalled()
+
+    const deadSock = new FakeSocket()
+    deadSock.destroyed = true
+    const skipQuitConn = new Connection({}) as unknown as ConnTestDouble
+    skipQuitConn._socket = asSocket(deadSock)
+    await skipQuitConn.end()
+    expect(deadSock.writes).toHaveLength(0)
+    expect(deadSock.destroy).toHaveBeenCalled()
+
+    const failingQuitConn = new Connection({}) as unknown as ConnTestDouble
+    failingQuitConn._socket = asSocket(new FakeSocket())
+    failingQuitConn._sendPacket = jest.fn(() => {
+      throw new Error('write failed')
+    })
+    await expect(failingQuitConn.end()).resolves.toBeUndefined()
+
+    const destroyConn = new Connection({}) as unknown as ConnTestDouble
+    destroyConn._socket = asSocket(socket)
     destroyConn._preparedCache.set('A', {
       id: 1,
       sql: 'A',
@@ -839,12 +1046,12 @@ describe('Connection runtime helpers', () => {
   })
 
   it('prepares statements across protocol branches', async () => {
-    const connection = new Connection({}) as any
-    connection._socket = new FakeSocket()
+    const connection = new Connection({}) as unknown as ConnTestDouble
+    connection._socket = asSocket(new FakeSocket())
     connection._current = { handler: null }
 
     const simplePromise = connection._prepareStatement('SELECT 1', true)
-    connection._current.handler(
+    connection._current!.handler!(
       packet(
         0,
         Buffer.concat([
@@ -861,11 +1068,11 @@ describe('Connection runtime helpers', () => {
       expect.objectContaining({ id: 1, cached: true })
     )
 
-    const fullConn = new Connection({}) as any
-    fullConn._socket = new FakeSocket()
+    const fullConn = new Connection({}) as unknown as ConnTestDouble
+    fullConn._socket = asSocket(new FakeSocket())
     fullConn._current = { handler: null }
     const fullPromise = fullConn._prepareStatement('SELECT ?', false)
-    fullConn._current.handler(
+    fullConn._current!.handler!(
       packet(
         0,
         Buffer.concat([
@@ -878,19 +1085,19 @@ describe('Connection runtime helpers', () => {
         ])
       )
     )
-    fullConn._current.handler(packet(1, columnDef(Types.LONG, 'param')))
-    fullConn._current.handler(packet(2, [0xfe]))
-    fullConn._current.handler(packet(3, columnDef(Types.LONG, 'col')))
-    fullConn._current.handler(packet(4, [0xfe]))
+    fullConn._current!.handler!(packet(1, columnDef(Types.LONG, 'param')))
+    fullConn._current!.handler!(packet(2, [0xfe]))
+    fullConn._current!.handler!(packet(3, columnDef(Types.LONG, 'col')))
+    fullConn._current!.handler!(packet(4, [0xfe]))
     await expect(fullPromise).resolves.toEqual(
       expect.objectContaining({ id: 2, cached: false })
     )
 
-    const eofDoneConn = new Connection({}) as any
-    eofDoneConn._socket = new FakeSocket()
+    const eofDoneConn = new Connection({}) as unknown as ConnTestDouble
+    eofDoneConn._socket = asSocket(new FakeSocket())
     eofDoneConn._current = { handler: null }
     const eofDone = eofDoneConn._prepareStatement('SELECT ?', true)
-    eofDoneConn._current.handler(
+    eofDoneConn._current!.handler!(
       packet(
         0,
         Buffer.concat([
@@ -903,14 +1110,14 @@ describe('Connection runtime helpers', () => {
         ])
       )
     )
-    eofDoneConn._current.handler(packet(1, [0xfe]))
+    eofDoneConn._current!.handler!(packet(1, [0xfe]))
     await expect(eofDone).resolves.toEqual(expect.objectContaining({ id: 5 }))
 
-    const colCountConn = new Connection({}) as any
-    colCountConn._socket = new FakeSocket()
+    const colCountConn = new Connection({}) as unknown as ConnTestDouble
+    colCountConn._socket = asSocket(new FakeSocket())
     colCountConn._current = { handler: null }
     const colCount = colCountConn._prepareStatement('SELECT ?', true)
-    colCountConn._current.handler(
+    colCountConn._current!.handler!(
       packet(
         0,
         Buffer.concat([
@@ -923,19 +1130,19 @@ describe('Connection runtime helpers', () => {
         ])
       )
     )
-    colCountConn._current.handler(packet(1, columnDef(Types.LONG, 'param')))
+    colCountConn._current!.handler!(packet(1, columnDef(Types.LONG, 'param')))
     await expect(colCount).resolves.toEqual(expect.objectContaining({ id: 6 }))
 
-    const errConn = new Connection({}) as any
-    errConn._socket = new FakeSocket()
+    const errConn = new Connection({}) as unknown as ConnTestDouble
+    errConn._socket = asSocket(new FakeSocket())
     errConn._current = { handler: null }
     const errPromise = errConn._prepareStatement('BAD', true)
-    errConn._current.handler(
+    errConn._current!.handler!(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     await expect(errPromise).rejects.toBeInstanceOf(Error)
 
-    const noCacheConn = new Connection({ prepare: false }) as any
+    const noCacheConn = new Connection({ prepare: false }) as unknown as ConnTestDouble
     noCacheConn._prepareStatement = jest.fn(
       async (_sql: string, cached: boolean) => ({
         id: 3,
@@ -949,7 +1156,7 @@ describe('Connection runtime helpers', () => {
     const prepared = await noCacheConn._getPreparedStatement('SELECT ?')
     expect(prepared.cached).toBe(false)
 
-    const existingConn = new Connection({}) as any
+    const existingConn = new Connection({}) as unknown as ConnTestDouble
     existingConn._preparedCache.set('X', {
       id: 1,
       sql: 'X',
@@ -962,7 +1169,7 @@ describe('Connection runtime helpers', () => {
     const reused = await existingConn._getPreparedStatement('X')
     expect(reused.lastUsedAt).toBeGreaterThan(1)
 
-    const zeroCacheConn = new Connection({ maxStatements: 0 }) as any
+    const zeroCacheConn = new Connection({ maxStatements: 0 }) as unknown as ConnTestDouble
     expect(zeroCacheConn.options.maxStatements).toBe(0)
     zeroCacheConn._prepareStatement = jest.fn(
       async (_sql: string, cached: boolean) => ({
@@ -977,7 +1184,7 @@ describe('Connection runtime helpers', () => {
     const zeroPrepared = await zeroCacheConn._getPreparedStatement('SELECT ?')
     expect(zeroPrepared.cached).toBe(false)
 
-    const executeErrConn = new Connection({}) as any
+    const executeErrConn = new Connection({}) as unknown as ConnTestDouble
     executeErrConn._current = {}
     executeErrConn._getPreparedStatement = jest.fn(async () => {
       throw new Error('prepare failed')
@@ -987,7 +1194,7 @@ describe('Connection runtime helpers', () => {
     await executeErrConn._executePrepared('SELECT ?', [1], jest.fn(), reject)
     expect(reject).toHaveBeenCalled()
 
-    const executeOkConn = new Connection({}) as any
+    const executeOkConn = new Connection({}) as unknown as ConnTestDouble
     executeOkConn._getPreparedStatement = jest.fn(async () => ({
       id: 11,
       sql: 'SELECT ?',
@@ -1002,7 +1209,7 @@ describe('Connection runtime helpers', () => {
   })
 
   it('serializes safe 64-bit integers and rejects unsafe integers', () => {
-    const connection = new Connection({}) as any
+    const connection = new Connection({}) as unknown as ConnTestDouble
     connection._sendPacket = jest.fn()
     connection._readQueryResult = jest.fn()
 
@@ -1032,9 +1239,9 @@ describe('Connection runtime helpers', () => {
   it('times out stalled connects and converts parser crashes into connection errors', async () => {
     jest.useFakeTimers()
 
-    const timeoutConn = new Connection({ connectTimeout: 5 }) as any
+    const timeoutConn = new Connection({ connectTimeout: 5 }) as unknown as ConnTestDouble
     const timeoutSocket = new FakeSocket()
-    timeoutConn._createSocket = jest.fn(() => timeoutSocket)
+    timeoutConn._createSocket = jest.fn(() => asSocket(timeoutSocket))
     const timeoutPromise = timeoutConn.connect().catch((error: Error) => error)
     await jest.advanceTimersByTimeAsync(6)
     await expect(timeoutPromise).resolves.toEqual(
@@ -1042,10 +1249,10 @@ describe('Connection runtime helpers', () => {
     )
     expect(timeoutSocket.destroy).toHaveBeenCalled()
 
-    const parserCrashConn = new Connection({}) as any
+    const parserCrashConn = new Connection({}) as unknown as ConnTestDouble
     const parserSocket = new FakeSocket()
     const parserError = jest.fn()
-    parserCrashConn._createSocket = jest.fn(() => parserSocket)
+    parserCrashConn._createSocket = jest.fn(() => asSocket(parserSocket))
     parserCrashConn._handlePacket = jest.fn(() => {
       throw new Error('bad packet')
     })
@@ -1053,12 +1260,12 @@ describe('Connection runtime helpers', () => {
     const parserPromise = parserCrashConn
       .connect()
       .catch((error: Error) => error)
-    parserCrashConn._parser.emit('packet', packet(0, [0x00]))
+    parserCrashConn._parser.push(buildPacket(Buffer.from([0x00]), 0))
     await expect(parserPromise).resolves.toEqual(
       expect.objectContaining({ message: 'bad packet' })
     )
 
-    const nonErrConn = new Connection({}) as any
+    const nonErrConn = new Connection({}) as unknown as ConnTestDouble
     const nonErrSocket = new FakeSocket()
     const nonErrSpy = jest.fn()
     nonErrConn._attachSocket(nonErrSocket)

@@ -62,19 +62,19 @@ export function castTextValue(
   const t = col.columnType
 
   if (
-    t === Types.TINY ||
-    t === Types.SHORT ||
-    t === Types.LONG ||
-    t === Types.INT24 ||
-    t === Types.YEAR
+    t === Types.TINY
+    || t === Types.SHORT
+    || t === Types.LONG
+    || t === Types.INT24
+    || t === Types.YEAR
   ) {
     return parseInt(raw, 10)
   }
 
   if (t === Types.LONGLONG) {
     const n = BigInt(raw)
-    return n >= BigInt(Number.MIN_SAFE_INTEGER) &&
-      n <= BigInt(Number.MAX_SAFE_INTEGER)
+    return n >= BigInt(Number.MIN_SAFE_INTEGER)
+      && n <= BigInt(Number.MAX_SAFE_INTEGER)
       ? Number(n)
       : n
   }
@@ -90,7 +90,8 @@ export function castTextValue(
   if (t === Types.JSON) {
     try {
       return JSON.parse(raw)
-    } catch {
+    }
+    catch {
       return raw
     }
   }
@@ -120,12 +121,190 @@ export function decodeTextRow(
     if (payload[offset] === 0xfb) {
       row[key] = null
       offset += 1
-    } else {
+    }
+    else {
       const { value, bytesRead } = readLengthEncodedString(payload, offset)
       offset += bytesRead
       row[key] = castTextValue(value, col, typeParsers)
     }
   }
 
+  return row
+}
+
+// ─── Compiled row decoder ───────────────────────────────────────────────────
+// Per-column cell readers are compiled once per resultset instead of
+// re-dispatching the type cascade for every cell. Readers assign directly
+// into the row object and return the next offset — zero intermediate
+// allocations in the hot loop.
+
+export type CellReader = (
+  row: Row,
+  payload: Buffer,
+  offset: number
+) => number
+
+export interface CompiledRowDecoder {
+  keys: string[]
+  readers: CellReader[]
+}
+
+function readTextCell(
+  payload: Buffer,
+  offset: number
+): { value: string | null, next: number } {
+  const len = payload[offset]
+  if (len === 0xfb) {
+    return { value: null, next: offset + 1 }
+  }
+  if (len < 0xfb) {
+    return { value: payload.toString('utf8', offset + 1, offset + 1 + len), next: offset + 1 + len }
+  }
+  if (len === 0xfc) {
+    const end = payload.readUInt16LE(offset + 1)
+    return { value: payload.toString('utf8', offset + 3, offset + 3 + end), next: offset + 3 + end }
+  }
+  if (len === 0xfd) {
+    const b0 = payload[offset + 1]
+    const b1 = payload[offset + 2]
+    const b2 = payload[offset + 3]
+    const size = b0 | (b1 << 8) | (b2 << 16)
+    return { value: payload.toString('utf8', offset + 4, offset + 4 + size), next: offset + 4 + size }
+  }
+  if (len === 0xfe) {
+    const big = payload.readBigUInt64LE(offset + 1)
+    const size = Number(big)
+    return { value: payload.toString('utf8', offset + 9, offset + 9 + size), next: offset + 9 + size }
+  }
+
+  // Remaining marker byte: treat as NULL, mirroring the legacy decoder.
+  return { value: null, next: offset + 1 }
+}
+
+function compileCellReader(
+  col: ColumnInfo,
+  typeParsers: MysqlTypeParsers,
+  key: string
+): CellReader {
+  const customParser = getTypeParser(col, typeParsers)
+  if (customParser) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      row[key] = cell.value === null ? null : customParser(cell.value, col)
+      return cell.next
+    }
+  }
+
+  const t = col.columnType
+
+  if (
+    t === Types.TINY
+    || t === Types.SHORT
+    || t === Types.LONG
+    || t === Types.INT24
+    || t === Types.YEAR
+  ) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      row[key] = cell.value === null ? null : parseInt(cell.value, 10)
+      return cell.next
+    }
+  }
+
+  if (t === Types.LONGLONG) {
+    // Fast path: <=15 digits always fits Number.MAX_SAFE_INTEGER, skipping
+    // the BigInt allocation entirely. Fallback preserves exact precision.
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      const raw: string | null = cell.value
+      row[key]
+        = raw === null
+          ? null
+          : raw.length <= 15
+            ? Number(raw)
+            : castLONGLONGSlow(raw)
+      return cell.next
+    }
+  }
+
+  if (t === Types.FLOAT || t === Types.DOUBLE) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      row[key] = cell.value === null ? null : parseFloat(cell.value)
+      return cell.next
+    }
+  }
+
+  if (t === Types.DECIMAL || t === Types.NEWDECIMAL) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      row[key] = cell.value
+      return cell.next
+    }
+  }
+
+  if (t === Types.JSON) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      try {
+        row[key] = cell.value === null ? null : JSON.parse(cell.value)
+      }
+      catch {
+        row[key] = cell.value
+      }
+      return cell.next
+    }
+  }
+
+  if (t === Types.DATE || t === Types.DATETIME || t === Types.TIMESTAMP) {
+    return (row, payload, offset) => {
+      const cell = readTextCell(payload, offset)
+      row[key] = cell.value === null || !cell.value || cell.value.startsWith('0000')
+        ? null
+        : parseMysqlDate(cell.value)
+      return cell.next
+    }
+  }
+
+  // VAR_STRING / VARCHAR / STRING / BLOB family and unknown types: raw text.
+  return (row, payload, offset) => {
+    if (payload[offset] === 0xfb) {
+      row[key] = null
+      return offset + 1
+    }
+    const cell = readTextCell(payload, offset)
+    row[key] = cell.value
+    return cell.next
+  }
+}
+
+function castLONGLONGSlow(raw: string): bigint | number {
+  const n = BigInt(raw)
+  return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(n)
+    : n
+}
+
+export function compileRowDecoder(
+  columns: ColumnInfo[],
+  typeParsers: MysqlTypeParsers = {}
+): CompiledRowDecoder {
+  const keys = precomputeColumnKeys(columns)
+  const readers = columns.map((col, i) =>
+    compileCellReader(col, typeParsers, keys[i])
+  )
+  return { keys, readers }
+}
+
+export function decodeCompiledRow(
+  payload: Buffer,
+  decoder: CompiledRowDecoder
+): Row {
+  const row: Row = {}
+  let offset = 0
+  const { readers } = decoder
+  for (let i = 0; i < readers.length; i++) {
+    offset = readers[i](row, payload, offset)
+  }
   return row
 }

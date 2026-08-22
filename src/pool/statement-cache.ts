@@ -41,7 +41,8 @@ export class PreparedStatementCache {
 
     if (this.map.has(sql)) {
       this.map.delete(sql)
-    } else if (this.map.size >= this.maxSize) {
+    }
+    else if (this.map.size >= this.maxSize) {
       const oldestKey = this.map.keys().next().value!
       const evicted = this.map.get(oldestKey)
       this.map.delete(oldestKey)

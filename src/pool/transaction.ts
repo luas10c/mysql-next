@@ -21,10 +21,12 @@ export async function withTransaction<T>(
     const result = await fn(connection)
     await connection.query('COMMIT')
     return result
-  } catch (err) {
+  }
+  catch (err) {
     try {
       await connection.query('ROLLBACK')
-    } catch {
+    }
+    catch {
       // ignore rollback failure
     }
     throw err
@@ -54,7 +56,8 @@ export async function openTransaction(
       guard()
       try {
         await connection.query('COMMIT')
-      } finally {
+      }
+      finally {
         release()
       }
     },
@@ -63,9 +66,11 @@ export async function openTransaction(
       guard()
       try {
         await connection.query('ROLLBACK')
-      } catch {
+      }
+      catch {
         // ignore rollback failure
-      } finally {
+      }
+      finally {
         release()
       }
     }
@@ -83,10 +88,12 @@ export async function withSavepoint<T>(
     const result = await fn()
     await connection.query(`RELEASE SAVEPOINT ${sp}`)
     return result
-  } catch (err) {
+  }
+  catch (err) {
     try {
       await connection.query(`ROLLBACK TO SAVEPOINT ${sp}`)
-    } catch {
+    }
+    catch {
       // ignore rollback failure
     }
     throw err

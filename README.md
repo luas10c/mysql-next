@@ -286,12 +286,17 @@ const sql = mysql('mysql://username:password@host:3306/database', {
   acquireTimeout: 30_000,
   prepare: true,
   maxStatements: 100,
+  resetOnRelease: false,
   types: {
     decimal: (raw) => raw,
     newdecimal: (raw) => raw
   }
 })
 ```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `resetOnRelease` | `false` | Sends `COM_RESET_CONNECTION` on every pool release, guaranteeing clean session state per borrow at the cost of one extra round trip (see [Benchmarks](#benchmarks)). |
 
 ### Dynamic passwords
 
@@ -353,7 +358,7 @@ await Promise.all([sql`select 1`, sql`select 1`])
 
 `max` controls the upper bound of concurrently active pooled connections.
 
-Connections returned to the pool are reset before reuse so session state and cached prepared statements do not leak between consumers.
+By default, connections returned to the pool are handed back without a server round trip, keeping prepared statement caches warm across borrows (see [Benchmarks](#benchmarks)). Set `resetOnRelease: true` to send `COM_RESET_CONNECTION` on every release instead, guaranteeing that session state never leaks between consumers at the cost of one extra round trip per release.
 
 ### Prepared statements
 
@@ -516,6 +521,42 @@ Exported result types include `QueryResult`, `QueryRows`, `SelectResult<T>`, `Co
 
 `mysql-next` does not ship with a migration system. Use your existing migration tool or execute SQL files during setup.
 
+## Benchmarks
+
+Head-to-head against `mysql2` and the classic `mysql` package on the same MySQL 8.0 server (Docker), sequential clients (`max: 1`), identical workloads and pool sizing. Measured with `perf_hooks` after warmup.
+
+| Workload                    | mysql-next | mysql2     | mysql (classic) |
+| --------------------------- | ---------: | ---------: | ---------------: |
+| Text query — `SELECT 1`     | **9,978/s**| 7,039/s    | 6,171/s         |
+| Prepared statement + params | **10,394/s**| 7,520/s   | 6,690/s *       |
+| Resultset — 200 rows        | **554/s**  | 535/s      | 544/s           |
+| Pool acquire + release      | **406,721/s**| 231,554/s| 15,358/s        |
+
+Ratios versus the runner-up per workload: **1.42x**, **1.38x**, **1.04x** and **1.76x**.
+
+\* The classic `mysql` package has no server-side prepare; its parameterized workload interpolates values client-side before sending.
+
+Numbers from a representative single run on Linux / Node 24; absolute values vary by machine and by run (the resultset workload is network/server-bound), but mysql-next leads or ties on every workload across repeated runs. Row decoding uses per-column compiled readers, keeping per-cell work allocation-free. The classic driver's low pool-cycling score comes from its connection-borrow handshake (`COM_PING` + auth check), which both modern drivers skip.
+
+### Reproducing
+
+```bash
+npm run bench
+```
+
+Requires a running MySQL instance reachable through `DATABASE_URL` (or `.env.local`). The script creates the target database if missing and prints the full table above, including heap deltas and the opt-in safety-mode row described below.
+
+### The safety trade-off
+
+By default the pool returns connections to the idle queue **without** a server round trip, which keeps prepared statement caches warm across borrows — this is what the numbers above measure, and it matches how mainstream drivers behave.
+
+If your app shares pools across tenants or needs guaranteed clean session state (user variables, temp tables, locks), opt in:
+
+```js
+const sql = mysql(url, { resetOnRelease: true })
+```
+
+This sends `COM_RESET_CONNECTION` on every release: one extra round trip per release plus a re-prepare per statement. On the same machine, prepared statements in this mode run at ~4,500 ops/s versus ~10,400 ops/s in default mode. Correctness first when you need it, speed first when you don't.
 
 ## Support
 

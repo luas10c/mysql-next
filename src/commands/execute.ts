@@ -64,7 +64,9 @@ export function getMysqlType(val: SqlPrimitive): number {
   if (typeof val === 'bigint') return Types.LONGLONG
   if (val instanceof Date) return Types.DATETIME
   if (Buffer.isBuffer(val)) return Types.BLOB
-  return Types.VAR_STRING
+  if (typeof val === 'string') return Types.VAR_STRING
+  // Fail loudly instead of silently serializing "[object Object]"/"1,2".
+  throw new TypeError(`Unsupported parameter type: ${typeof val}`)
 }
 
 export function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
@@ -83,30 +85,39 @@ export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
 
     if (typeof val === 'boolean') {
       writer.writeUInt8(val ? 1 : 0)
-    } else if (typeof val === 'number' && Number.isInteger(val)) {
+    }
+    else if (typeof val === 'number' && Number.isInteger(val)) {
       if (!Number.isSafeInteger(val)) {
         throw new Error('Unsafe integers cannot be used in SQL')
       }
       if (val >= -0x80000000 && val <= 0x7fffffff) {
         writer.writeInt32LE(val)
-      } else {
+      }
+      else {
         writer.writeBigInt64LE(BigInt(val))
       }
-    } else if (typeof val === 'number') {
+    }
+    else if (typeof val === 'number') {
       if (!Number.isFinite(val)) {
         throw new Error('Non-finite numbers cannot be used in SQL')
       }
       writer.writeDoubleLE(val)
-    } else if (typeof val === 'bigint') {
+    }
+    else if (typeof val === 'bigint') {
       writer.writeBigInt64LE(val)
-    } else if (val instanceof Date) {
+    }
+    else if (val instanceof Date) {
       writer.writeBuffer(encodeDateTime(val))
-    } else if (Buffer.isBuffer(val)) {
+    }
+    else if (Buffer.isBuffer(val)) {
       writer.writeLengthEncodedInt(val.length)
       writer.writeBuffer(val)
-    } else {
-      const str = String(val)
-      writer.writeLengthEncodedString(str)
+    }
+    else if (typeof val === 'string') {
+      writer.writeLengthEncodedString(val)
+    }
+    else {
+      throw new TypeError(`Unsupported parameter type: ${typeof val}`)
     }
   }
   return writer.toBuffer()

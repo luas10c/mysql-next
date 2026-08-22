@@ -1,5 +1,4 @@
 import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls'
-import type { MysqlTypeParsers } from './types'
 import { Connection } from './connection/connection'
 import { MySQLError } from './errors/mysql-error'
 import { Pool } from './pool/pool'
@@ -11,7 +10,6 @@ import {
   type TemplateInterpolation,
   type SqlFragment
 } from './template/builder'
-import { escapeValue, escapeIdentifier } from './template/format'
 import {
   withTransaction,
   withSavepoint,
@@ -97,7 +95,7 @@ export interface Sql extends SqlHelper {
   readonly connections: PoolStats
   end(): Promise<void>
   destroy(): void
-  connect(): Promise<BoundSql & { end(): Promise<void>; destroy(): void }>
+  connect(): Promise<BoundSql & { end(): Promise<void>, destroy(): void }>
 
   on<K extends keyof PoolEvents>(event: K, listener: PoolEvents[K]): this
   off<K extends keyof PoolEvents>(event: K, listener: PoolEvents[K]): this
@@ -285,7 +283,7 @@ function mysql(
     },
 
     async connect(): Promise<
-      BoundSql & { end(): Promise<void>; destroy(): void }
+      BoundSql & { end(): Promise<void>, destroy(): void }
     > {
       const conn = new Connection(resolved as ConnectionOptions)
       await conn.connect()

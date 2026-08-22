@@ -8,6 +8,7 @@ import {
 } from '#/commands/execute'
 import { buildQueryPayload, inferCommand } from '#/commands/query'
 import { buildPreparePayload, buildClosePayload } from '#/commands/prepare'
+import { buildResetConnectionPayload } from '#/commands/reset'
 import { buildPingPayload } from '#/commands/ping'
 import { Types, Commands } from '#/utils/constants'
 
@@ -61,6 +62,20 @@ describe('Commands module', () => {
     expect(() => buildValuesBuffer([Number.MAX_SAFE_INTEGER + 1])).toThrow(
       'Unsafe integers cannot be used in SQL'
     )
+    // Unsupported param types must fail loudly instead of silently
+    // serializing "[object Object]" or "1,2" into the wire protocol.
+    expect(() => getMysqlType({ a: 1 } as never)).toThrow(
+      'Unsupported parameter type: object'
+    )
+    expect(() => getMysqlType([1, 2] as never)).toThrow(
+      'Unsupported parameter type: object'
+    )
+    expect(() => getMysqlType(Symbol('x') as never)).toThrow(
+      'Unsupported parameter type: symbol'
+    )
+    expect(() => buildValuesBuffer([{ bad: true } as never])).toThrow(
+      'Unsupported parameter type: object'
+    )
   })
 
   it('builds type buffers and values buffers', () => {
@@ -92,6 +107,9 @@ describe('Commands module', () => {
     expect(buildQueryPayload('SELECT 1')[0]).toBe(Commands.COM_QUERY)
     expect(buildPreparePayload('SELECT 1')[0]).toBe(Commands.COM_STMT_PREPARE)
     expect(buildClosePayload(5)[0]).toBe(Commands.COM_STMT_CLOSE)
+    expect(buildResetConnectionPayload()).toEqual(
+      Buffer.from([Commands.COM_RESET_CONNECTION])
+    )
     expect(buildPingPayload()[0]).toBe(Commands.COM_PING)
     expect(inferCommand('SELECT * FROM users')).toBe('SELECT')
     expect(inferCommand('  INSERT INTO users...')).toBe('INSERT')

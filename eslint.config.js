@@ -14,6 +14,14 @@ export default defineConfig([
   js.configs.recommended,
   ts.configs.recommended,
   {
+    name: 'node/globals',
+    languageOptions: {
+      globals: {
+        ...globals.node
+      }
+    }
+  },
+  {
     name: 'stylistic/customize',
     ...stylistic.configs.customize({
       indent: 2,

@@ -21,8 +21,8 @@ function readBinaryDateTime(buf: Buffer, offset: number): BinaryValueResult {
   const hours = length >= 7 ? buf.readUInt8(offset + 5) : 0
   const minutes = length >= 7 ? buf.readUInt8(offset + 6) : 0
   const seconds = length >= 7 ? buf.readUInt8(offset + 7) : 0
-  const milliseconds =
-    length === 11 ? Math.floor(buf.readUInt32LE(offset + 8) / 1000) : 0
+  const milliseconds
+    = length === 11 ? Math.floor(buf.readUInt32LE(offset + 8) / 1000) : 0
 
   return {
     value: new Date(
@@ -70,32 +70,32 @@ export function readBinaryValue(
   if (t === Types.NULL) return { value: null, bytesRead: 0 }
 
   if (t === Types.TINY) {
-    const v =
-      col.flags & FieldFlags.UNSIGNED
+    const v
+      = col.flags & FieldFlags.UNSIGNED
         ? buf.readUInt8(offset)
         : buf.readInt8(offset)
     return { value: v, bytesRead: 1 }
   }
 
   if (t === Types.SHORT || t === Types.YEAR) {
-    const v =
-      col.flags & FieldFlags.UNSIGNED
+    const v
+      = col.flags & FieldFlags.UNSIGNED
         ? buf.readUInt16LE(offset)
         : buf.readInt16LE(offset)
     return { value: v, bytesRead: 2 }
   }
 
   if (t === Types.LONG || t === Types.INT24) {
-    const v =
-      col.flags & FieldFlags.UNSIGNED
+    const v
+      = col.flags & FieldFlags.UNSIGNED
         ? buf.readUInt32LE(offset)
         : buf.readInt32LE(offset)
     return { value: v, bytesRead: 4 }
   }
 
   if (t === Types.LONGLONG) {
-    const v =
-      col.flags & FieldFlags.UNSIGNED
+    const v
+      = col.flags & FieldFlags.UNSIGNED
         ? buf.readBigUInt64LE(offset)
         : buf.readBigInt64LE(offset)
     return { value: v, bytesRead: 8 }
@@ -115,8 +115,8 @@ export function readBinaryValue(
 
   const { value: len, bytesRead: lb } = readLengthEncodedInt(buf, offset)
   const rawLen = (len ?? 0) as number
-  const raw =
-    len === null
+  const raw
+    = len === null
       ? null
       : buf.toString('utf8', offset + lb, offset + lb + rawLen)
   return {
@@ -128,8 +128,7 @@ export function readBinaryValue(
 export function decodeBinaryRow(
   payload: Buffer,
   columns: ColumnInfo[],
-  typeParsers: MysqlTypeParsers = {},
-  columnKeys?: string[]
+  typeParsers: MysqlTypeParsers = {}
 ): Row {
   const row: Row = {}
   let offset = 1
@@ -137,7 +136,7 @@ export function decodeBinaryRow(
   const nullBitmapSize = Math.ceil((columns.length + 2) / 8)
   const nullBitmap = payload.subarray(offset, offset + nullBitmapSize)
   offset += nullBitmapSize
-  const keys = columnKeys ?? precomputeColumnKeys(columns)
+  const keys = precomputeColumnKeys(columns)
 
   for (let i = 0; i < columns.length; i++) {
     const key = keys[i]

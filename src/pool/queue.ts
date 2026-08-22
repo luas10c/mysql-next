@@ -1,4 +1,4 @@
-interface QueueNode<T> {
+export interface QueueNode<T> {
   value: T
   next: QueueNode<T> | null
   prev: QueueNode<T> | null
@@ -17,7 +17,8 @@ export class FastQueue<T> {
     const node: QueueNode<T> = { value, next: null, prev: this.tail }
     if (this.tail) {
       this.tail.next = node
-    } else {
+    }
+    else {
       this.head = node
     }
     this.tail = node
@@ -31,7 +32,8 @@ export class FastQueue<T> {
     this.head = node.next
     if (this.head) {
       this.head.prev = null
-    } else {
+    }
+    else {
       this.tail = null
     }
     node.next = null
@@ -39,19 +41,22 @@ export class FastQueue<T> {
     return node.value
   }
 
-  remove(node: QueueNode<T>): boolean {
-    if (!node) return false
+  remove(node: QueueNode<T> | null): boolean {
+    if (node === null) return false
     if (node.prev) {
       node.prev.next = node.next
-    } else if (this.head === node) {
+    }
+    else if (this.head === node) {
       this.head = node.next
-    } else {
+    }
+    else {
       return false
     }
 
     if (node.next) {
       node.next.prev = node.prev
-    } else {
+    }
+    else {
       this.tail = node.prev
     }
 

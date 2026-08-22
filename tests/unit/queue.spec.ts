@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@jest/globals'
-import { FastQueue } from '#/pool/queue'
+import { FastQueue, type QueueNode } from '#/pool/queue'
 
 describe('FastQueue', () => {
   it('supports FIFO operations, node removal and clearing', () => {
@@ -21,7 +21,7 @@ describe('FastQueue', () => {
     expect(q.length).toBe(1)
     expect(q.toArray()).toEqual([30])
 
-    expect(q.remove(null as any)).toBe(false)
+    expect(q.remove(null)).toBe(false)
     expect(q.remove(n1)).toBe(false)
 
     expect(q.remove(n3)).toBe(true)
@@ -39,8 +39,12 @@ describe('FastQueue', () => {
     const q = new FastQueue<number>()
     q.push(1)
     q.push(2)
-    const fakeDetachedNode = { value: 99, next: null, prev: null }
-    expect(q.remove(fakeDetachedNode as any)).toBe(false)
+    const fakeDetachedNode: QueueNode<number> = {
+      value: 99,
+      next: null,
+      prev: null
+    }
+    expect(q.remove(fakeDetachedNode)).toBe(false)
   })
 
   it('shifts elements in sequence until empty', () => {

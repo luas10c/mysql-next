@@ -4,7 +4,13 @@ import { decodeBinaryRow, readBinaryValue } from '#/protocol/packets/binary-row'
 import { decodeColumnDefinition } from '#/protocol/packets/column'
 import { decodeERR } from '#/protocol/packets/err'
 import { decodeOK } from '#/protocol/packets/ok'
-import { decodeTextRow, getColumnKey, castTextValue } from '#/protocol/packets/text-row'
+import {
+  compileRowDecoder,
+  decodeCompiledRow,
+  decodeTextRow,
+  getColumnKey,
+  castTextValue
+} from '#/protocol/packets/text-row'
 import type { ColumnInfo } from '#/types'
 import { FieldFlags, Types } from '#/utils/constants'
 import { writeLengthEncodedString } from '#/protocol/buffer-writer'
@@ -446,6 +452,239 @@ describe('decodeTextRow', () => {
     expect(binary.float2).toBeCloseTo(3.5)
     expect(binary.double2).toBeCloseTo(4.5)
     expect(binary.varchar).toBe('text')
+  })
+})
+
+describe('compiled row decoder', () => {
+  function lenEnc(value: string | null): Buffer {
+    if (value === null) return Buffer.from([0xfb])
+    const b = Buffer.from(value, 'utf8')
+    if (b.length < 0xfb) {
+      return Buffer.concat([Buffer.from([b.length]), b])
+    }
+    if (b.length <= 0xffff) {
+      const head = Buffer.alloc(3)
+      head[0] = 0xfc
+      head.writeUInt16LE(b.length, 1)
+      return Buffer.concat([head, b])
+    }
+    const head = Buffer.alloc(9)
+    head[0] = 0xfe
+    head.writeBigUInt64LE(BigInt(b.length), 1)
+    return Buffer.concat([head, b])
+  }
+
+  function buildRow(values: (string | null)[]): Buffer {
+    return Buffer.concat(values.map(lenEnc))
+  }
+
+  it('decodes every column type through compiled readers', () => {
+    const columns: ColumnInfo[] = [
+      createColumn('txt', Types.VAR_STRING),
+      createColumn('i', Types.LONG),
+      createColumn('big', Types.LONGLONG),
+      createColumn('huge', Types.LONGLONG),
+      createColumn('edge', Types.LONGLONG),
+      createColumn('hugeNeg', Types.LONGLONG),
+      createColumn('neg', Types.LONGLONG),
+      createColumn('f', Types.DOUBLE),
+      createColumn('dec', Types.NEWDECIMAL),
+      createColumn('json', Types.JSON),
+      createColumn('dt', Types.DATETIME),
+      createColumn('nul', Types.VAR_STRING),
+      { ...createColumn('custom', Types.NEWDECIMAL), nameAlias: 'alias' }
+    ]
+    const typeParsers = {
+      newdecimal: (raw: string) => Number(raw)
+    }
+
+    const payload = buildRow([
+      'text',
+      '42',
+      '12345',
+      '99999999999999999999',
+      '9007199254740991',
+      '-99999999999999999999',
+      '-7',
+      '2.5',
+      '1.25',
+      '{"ok":true}',
+      '2024-06-15 10:20:30.5',
+      null,
+      '9.75'
+    ])
+
+    const decoder = compileRowDecoder(columns, typeParsers)
+    expect(decoder.keys).toEqual([
+      'txt',
+      'i',
+      'big',
+      'huge',
+      'edge',
+      'hugeNeg',
+      'neg',
+      'f',
+      'dec',
+      'json',
+      'dt',
+      'nul',
+      'alias'
+    ])
+
+    const row = decodeCompiledRow(payload, decoder)
+    expect(row.txt).toBe('text')
+    expect(row.i).toBe(42)
+    expect(row.big).toBe(12345)
+    expect(row.huge).toBe(99999999999999999999n)
+    expect(row.edge).toBe(9007199254740991)
+    expect(row.hugeNeg).toBe(-99999999999999999999n)
+    expect(row.neg).toBe(-7)
+    expect(row.f).toBe(2.5)
+    expect(row.dec).toBe(1.25)
+    expect(row.json).toEqual({ ok: true })
+    expect(row.dt).toEqual(new Date(2024, 5, 15, 10, 20, 30, 500))
+    expect(row.nul).toBeNull()
+  })
+
+  it('covers invalid json, zero dates and multi-byte string lengths', () => {
+    const longText = 'y'.repeat(300) // forces the 0xfc length path
+    const columns: ColumnInfo[] = [
+      createColumn('longTxt', Types.VAR_STRING),
+      createColumn('badJson', Types.JSON),
+      createColumn('zeroDate', Types.DATETIME)
+    ]
+
+    const payload = buildRow([longText, '{broken', '0000-00-00 00:00:00'])
+    const row = decodeCompiledRow(payload, compileRowDecoder(columns))
+
+    expect(row.longTxt).toBe(longText)
+    expect(row.badJson).toBe('{broken')
+    expect(row.zeroDate).toBeNull()
+  })
+
+  it('matches legacy decodeTextRow output for identical payloads', () => {
+    const columns: ColumnInfo[] = [
+      createColumn('a', Types.LONG),
+      createColumn('b', Types.VAR_STRING),
+      createColumn('c', Types.FLOAT)
+    ]
+    const payload = buildRow(['7', 'hello', '3.5'])
+    const keys = ['a', 'b', 'c']
+
+    const legacy = decodeTextRow(payload, columns, {}, keys)
+    const compiled = decodeCompiledRow(payload, compileRowDecoder(columns))
+    expect(compiled).toEqual(legacy)
+  })
+
+  it('honors multi-byte length headers without requiring huge payloads', () => {
+    // Synthetic frames exercise the 0xfc/0xfd/0xfe length encodings; the
+    // decoder trusts the declared size exactly like it would on the wire.
+    function frame(marker: number, declared: number, body: string): Buffer {
+      const bodyBuf = Buffer.from(body, 'utf8')
+      if (marker === 0xfc) {
+        const head = Buffer.alloc(3)
+        head[0] = marker
+        head.writeUInt16LE(declared, 1)
+        return Buffer.concat([head, bodyBuf])
+      }
+      if (marker === 0xfd) {
+        const head = Buffer.alloc(4)
+        head[0] = marker
+        head[1] = declared & 0xff
+        head[2] = (declared >> 8) & 0xff
+        head[3] = (declared >> 16) & 0xff
+        return Buffer.concat([head, bodyBuf])
+      }
+      const head = Buffer.alloc(9)
+      head[0] = marker
+      head.writeBigUInt64LE(BigInt(declared), 1)
+      return Buffer.concat([head, bodyBuf])
+    }
+
+    const columns: ColumnInfo[] = [createColumn('v', Types.VAR_STRING)]
+    const decoder = compileRowDecoder(columns)
+
+    expect(
+      decodeCompiledRow(frame(0xfc, 5, 'hello'), decoder).v
+    ).toBe('hello')
+    expect(
+      decodeCompiledRow(frame(0xfd, 5, 'hello'), decoder).v
+    ).toBe('hello')
+    expect(
+      decodeCompiledRow(frame(0xfe, 5, 'hello'), decoder).v
+    ).toBe('hello')
+  })
+
+  it('handles null markers and rare types across every compiled reader', () => {
+    const columns: ColumnInfo[] = [
+      createColumn('i', Types.LONG),
+      createColumn('big', Types.LONGLONG),
+      createColumn('f', Types.FLOAT),
+      createColumn('d', Types.DOUBLE),
+      createColumn('dec', Types.NEWDECIMAL),
+      createColumn('j', Types.JSON),
+      createColumn('dateOnly', Types.DATE),
+      createColumn('ts', Types.TIMESTAMP),
+      createColumn('geom', Types.GEOMETRY),
+      createColumn('typedNull', Types.NULL),
+      { ...createColumn('cust', Types.DECIMAL), nameAlias: 'custAlias' }
+    ]
+    const typeParsers = { decimal: (raw: string) => Number(raw) }
+    const decoder = compileRowDecoder(columns, typeParsers)
+
+    // Every reader sees its own 0xfb null-marker branch.
+    const allNull = Buffer.from(Array.from({ length: columns.length }, () => 0xfb))
+    const expectedNulls = {
+      i: null,
+      big: null,
+      f: null,
+      d: null,
+      dec: null,
+      j: null,
+      dateOnly: null,
+      ts: null,
+      geom: null,
+      typedNull: null,
+      custAlias: null
+    }
+    expect(decodeCompiledRow(allNull, decoder)).toEqual(expectedNulls)
+
+    // The invalid 0xff marker maps to NULL too, mirroring the legacy decoder.
+    const allFF = Buffer.from(Array.from({ length: columns.length }, () => 0xff))
+    expect(decodeCompiledRow(allFF, decoder)).toEqual(expectedNulls)
+
+    // Rare types through their specialized readers.
+    const values = buildRow([
+      '9',
+      '-3',
+      '0.5',
+      '1.5',
+      '2.25',
+      '"str"',
+      '2024-06-15',
+      '2024-06-15 01:02:03',
+      'raw-bytes',
+      'ignored',
+      '77'
+    ])
+    const row = decodeCompiledRow(values, decoder)
+    expect(row.i).toBe(9)
+    expect(row.big).toBe(-3)
+    expect(row.f).toBe(0.5)
+    expect(row.d).toBe(1.5)
+    expect(row.dec).toBe('2.25')
+    expect(row.j).toBe('str')
+    expect(row.dateOnly).toEqual(new Date(2024, 5, 15))
+    expect(row.ts).toEqual(new Date(2024, 5, 15, 1, 2, 3))
+    expect(row.geom).toBe('raw-bytes')
+    expect(row.typedNull).toBe('ignored')
+    expect(row.custAlias).toBe(77)
+
+    // Empty string cell stays an empty string (not null).
+    const empty = decodeCompiledRow(buildRow(['']), compileRowDecoder([
+      createColumn('s', Types.VAR_STRING)
+    ]))
+    expect(empty.s).toBe('')
   })
 })
 

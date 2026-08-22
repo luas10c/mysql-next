@@ -58,11 +58,13 @@ export class Pool extends EventEmitter {
   private readonly _idleTimeout: number
   private readonly _connectTimeout: number
   private readonly _acquireTimeout: number
+  private readonly _resetOnRelease: boolean
 
   _active = new Set<Connection>()
   private _idle = new FastQueue<IdleEntry>()
   private _resetting = new Set<Connection>()
   private _waiting = new FastQueue<Waiter>()
+  private readonly _recycling = new WeakSet<Connection>()
 
   _closed = false
 
@@ -77,6 +79,7 @@ export class Pool extends EventEmitter {
     this._idleTimeout = resolved.idleTimeout ?? 30_000
     this._connectTimeout = resolved.connectTimeout ?? 10_000
     this._acquireTimeout = resolved.acquireTimeout ?? 30_000
+    this._resetOnRelease = resolved.resetOnRelease ?? false
   }
 
   async _createConnection(): Promise<Connection> {
@@ -122,41 +125,45 @@ export class Pool extends EventEmitter {
     if (this._closed) throw new Error('Pool is closed')
     const startedAt = Date.now()
 
-    for (const { conn } of this._idle.toArray()) {
-      conn.socket?.ref()
+    // Only materialize the idle queue when there is something to ref().
+    if (this._idle.length > 0) {
+      for (const { conn } of this._idle.toArray()) {
+        conn.socket?.ref()
+      }
     }
 
     while (this._idle.length > 0) {
       const { conn, timer } = this._idle.shift()!
       clearTimeout(timer)
 
-      const isSocketOk =
-        !conn.socket ||
-        (!conn.socket.destroyed && conn.socket.writable !== false)
+      const isSocketOk
+        = !conn.socket
+          || (!conn.socket.destroyed && conn.socket.writable !== false)
 
       if (isSocketOk) {
         this._active.add(conn)
-        ;(conn as Connection & { _acquireDuration?: number })._acquireDuration =
-          Date.now() - startedAt
+        ;(conn as Connection & { _acquireDuration?: number })._acquireDuration
+          = Date.now() - startedAt
         this.emit('acquire', {
           connectionId: (conn as Connection & { _poolId: number })._poolId ?? 0,
           reused: true,
           duration: Date.now() - startedAt
         })
         return conn
-      } else {
+      }
+      else {
         conn.destroy()
       }
     }
 
     if (
-      this._active.size + this._idle.length + this._resetting.size <
-      this._max
+      this._active.size + this._idle.length + this._resetting.size
+      < this._max
     ) {
       const conn = await this._createConnection()
       this._active.add(conn)
-      ;(conn as Connection & { _acquireDuration?: number })._acquireDuration =
-        Date.now() - startedAt
+      ;(conn as Connection & { _acquireDuration?: number })._acquireDuration
+        = Date.now() - startedAt
       this.emit('acquire', {
         connectionId: (conn as Connection & { _poolId: number })._poolId ?? 0,
         reused: false,
@@ -195,29 +202,33 @@ export class Pool extends EventEmitter {
   }
 
   release(conn: Connection): void {
+    // Double-release guard: recycling the same socket twice would push it
+    // into the idle queue twice and hand it to two consumers at once.
+    // Checked first so phantom releases never emit events.
+    if (this._recycling.has(conn)) return
+
     this._active.delete(conn)
     const connectionId = (conn as Connection & { _poolId: number })._poolId ?? 0
     this.emit('release', { connectionId })
 
-    this._resetting.add(conn)
-    void this._recycleConnection(conn)
-  }
+    this._recycling.add(conn)
 
-  private async _recycleConnection(conn: Connection): Promise<void> {
-    try {
-      await conn.reset()
-    } catch {
-      this._resetting.delete(conn)
-      conn.destroy()
-
-      if (this._active.size === 0 && this._resetting.size === 0) {
-        this.emit('drain', { stats: this.stats })
-      }
+    // Fast path: hand the connection straight back without a server round
+    // trip. Session state survives between borrows, which keeps prepared
+    // statement caches warm — matching mainstream driver defaults.
+    if (!this._resetOnRelease) {
+      this._handOff(conn)
+      this._recycling.delete(conn)
       return
     }
 
-    this._resetting.delete(conn)
+    this._resetting.add(conn)
+    void this._recycleConnection(conn).finally(() => {
+      this._recycling.delete(conn)
+    })
+  }
 
+  private _handOff(conn: Connection): void {
     if (this._closed) {
       conn.destroy()
       return
@@ -245,6 +256,30 @@ export class Pool extends EventEmitter {
     }
   }
 
+  private async _recycleConnection(conn: Connection): Promise<void> {
+    try {
+      await conn.reset()
+    }
+    catch {
+      this._resetting.delete(conn)
+      conn.destroy()
+
+      if (this._active.size === 0 && this._resetting.size === 0) {
+        this.emit('drain', { stats: this.stats })
+      }
+      return
+    }
+
+    this._resetting.delete(conn)
+
+    if (this._closed) {
+      conn.destroy()
+      return
+    }
+
+    this._handOff(conn)
+  }
+
   private _removeIdle(conn: Connection): void {
     const arr = this._idle.toArray()
     const idx = arr.findIndex((e) => e.conn === conn)
@@ -262,7 +297,8 @@ export class Pool extends EventEmitter {
     const conn = await this.acquire()
     try {
       return await conn.query(sql, values as SqlPrimitive[])
-    } finally {
+    }
+    finally {
       this.release(conn)
     }
   }
@@ -271,7 +307,8 @@ export class Pool extends EventEmitter {
     const conn = await this.acquire()
     try {
       return await fn(conn)
-    } finally {
+    }
+    finally {
       this.release(conn)
     }
   }
@@ -333,9 +370,11 @@ export class Pool extends EventEmitter {
   get totalCount(): number {
     return this._active.size + this._idle.length + this._resetting.size
   }
+
   get idleCount(): number {
     return this._idle.length
   }
+
   get waitingCount(): number {
     return this._waiting.length
   }

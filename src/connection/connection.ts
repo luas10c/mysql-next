@@ -7,7 +7,11 @@ import { scrambleNativePassword, scrambleCachingSha2Password } from '../protocol
 import { decodeOK } from '../protocol/packets/ok'
 import { decodeERR } from '../protocol/packets/err'
 import { decodeColumnDefinition } from '../protocol/packets/column'
-import { decodeTextRow, precomputeColumnKeys } from '../protocol/packets/text-row'
+import {
+  compileRowDecoder,
+  decodeCompiledRow,
+  type CompiledRowDecoder
+} from '../protocol/packets/text-row'
 import { decodeBinaryRow } from '../protocol/packets/binary-row'
 import { Capabilities, Commands } from '../utils/constants'
 import {
@@ -27,6 +31,7 @@ import {
   buildPreparePayload,
   buildClosePayload,
   buildQueryPayload,
+  buildResetConnectionPayload,
   inferCommand
 } from '../commands'
 import type {
@@ -40,14 +45,14 @@ import type {
   QueryEvent
 } from '../types'
 
-const CLIENT_FLAGS =
-  Capabilities.CLIENT_LONG_PASSWORD |
-  Capabilities.CLIENT_PROTOCOL_41 |
-  Capabilities.CLIENT_SECURE_CONNECTION |
-  Capabilities.CLIENT_TRANSACTIONS |
-  Capabilities.CLIENT_PLUGIN_AUTH |
-  Capabilities.CLIENT_LONG_FLAG |
-  Capabilities.CLIENT_DEPRECATE_EOF
+const CLIENT_FLAGS
+  = Capabilities.CLIENT_LONG_PASSWORD
+    | Capabilities.CLIENT_PROTOCOL_41
+    | Capabilities.CLIENT_SECURE_CONNECTION
+    | Capabilities.CLIENT_TRANSACTIONS
+    | Capabilities.CLIENT_PLUGIN_AUTH
+    | Capabilities.CLIENT_LONG_FLAG
+    | Capabilities.CLIENT_DEPRECATE_EOF
 
 type ResolveQuery = (result: QueryResult) => void
 type RejectQuery = (err: Error) => void
@@ -60,11 +65,11 @@ interface HandshakeInfo {
   capabilities: number
 }
 
-type ConnectionState =
-  | 'handshake'
-  | 'auth_response'
-  | 'auth_switch'
-  | 'caching_sha2_extra'
+type ConnectionState
+  = | 'handshake'
+    | 'auth_response'
+    | 'auth_switch'
+    | 'caching_sha2_extra'
 
 interface PendingOp {
   state?: ConnectionState
@@ -206,7 +211,8 @@ export class Connection extends EventEmitter {
       this._packetListener = (pkt: Packet) => {
         try {
           this._handlePacket(pkt)
-        } catch (err) {
+        }
+        catch (err) {
           this._handleError(
             err instanceof Error ? err : new Error('Malformed MySQL packet')
           )
@@ -236,10 +242,15 @@ export class Connection extends EventEmitter {
 
   private _attachSocket(socket: AnySocket): void {
     this._socket = socket
+    // Disable Nagle: the wire protocol is request/response with small
+    // packets, and coalescing here interacts with delayed ACKs producing
+    // ~40ms stalls on multi-write flows (prepare/execute/close).
+    socket.setNoDelay(true)
     socket.on('data', (chunk: Buffer) => {
       try {
         this._parser.push(chunk)
-      } catch (err) {
+      }
+      catch (err) {
         this._handleError(
           err instanceof Error ? err : new Error('Malformed MySQL packet')
         )
@@ -330,6 +341,9 @@ export class Connection extends EventEmitter {
     offset += 10 // reserved
 
     const scramble2Len = Math.max(13, authPluginDataLen - 8)
+    if (offset + scramble2Len > payload.length) {
+      throw new Error('Malformed handshake packet')
+    }
     const scramble2 = payload.subarray(offset, offset + scramble2Len - 1)
     offset += scramble2Len
 
@@ -381,7 +395,8 @@ export class Connection extends EventEmitter {
       }
 
       this._sendHandshakeResponse(scramble, authPlugin)
-    } catch (err) {
+    }
+    catch (err) {
       this._current?.reject?.(
         err instanceof Error ? err : new Error(String(err))
       )
@@ -440,8 +455,8 @@ export class Connection extends EventEmitter {
       }
 
       const host = this.options.host ?? '127.0.0.1'
-      const sslOptions =
-        this.options.ssl && typeof this.options.ssl === 'object'
+      const sslOptions
+        = this.options.ssl && typeof this.options.ssl === 'object'
           ? this.options.ssl
           : {}
 
@@ -471,8 +486,8 @@ export class Connection extends EventEmitter {
 
     const flags = this._getClientFlags()
 
-    const authResponse =
-      authPlugin === 'caching_sha2_password'
+    const authResponse
+      = authPlugin === 'caching_sha2_password'
         ? scrambleCachingSha2Password(password, scramble)
         : scrambleNativePassword(password, scramble)
 
@@ -513,6 +528,9 @@ export class Connection extends EventEmitter {
     if (payload[0] === 0x00) {
       this._clearConnectTimeout()
       this._connected = true
+      // Handshake is complete: drop the resolved password from memory.
+      // No post-auth flow (COM_RESET_CONNECTION, etc.) re-authenticates.
+      this._resolvedPassword = null
       const resolve = this._current!.resolve as (v: unknown) => void
       this._current = null
       this._drainQueue()
@@ -538,7 +556,8 @@ export class Connection extends EventEmitter {
           resolve: this._current!.resolve,
           reject: this._current!.reject
         }
-      } else if (payload[1] === 0x04) {
+      }
+      else if (payload[1] === 0x04) {
         if (!this._secure) {
           this._current!.reject!(
             new Error('caching_sha2_password full authentication requires TLS')
@@ -572,8 +591,8 @@ export class Connection extends EventEmitter {
 
     const newScramble = payload.subarray(offset, payload.length - 1)
 
-    const authResponse =
-      pluginName === 'caching_sha2_password'
+    const authResponse
+      = pluginName === 'caching_sha2_password'
         ? scrambleCachingSha2Password(this._resolvedPassword ?? '', newScramble)
         : scrambleNativePassword(this._resolvedPassword ?? '', newScramble)
 
@@ -602,6 +621,9 @@ export class Connection extends EventEmitter {
   }
 
   private _sendPacket(payload: Buffer): void {
+    const socket = this._socket
+    if (!socket) throw new Error('Socket is not connected')
+
     let offset = 0
 
     while (offset < payload.length) {
@@ -614,15 +636,15 @@ export class Connection extends EventEmitter {
         this._sequenceId++
       )
 
-      this._socket!.write(pkt)
+      socket.write(pkt)
       offset += chunkLength
     }
 
     if (
-      payload.length > 0 &&
-      payload.length % MAX_PACKET_PAYLOAD_LENGTH === 0
+      payload.length > 0
+      && payload.length % MAX_PACKET_PAYLOAD_LENGTH === 0
     ) {
-      this._socket!.write(buildPacket(Buffer.alloc(0), this._sequenceId++))
+      socket.write(buildPacket(Buffer.alloc(0), this._sequenceId++))
     }
   }
 
@@ -637,12 +659,16 @@ export class Connection extends EventEmitter {
   query(sql: string, values: SqlPrimitive[] = []): Promise<QueryResult> {
     return new Promise((resolve, reject) => {
       const startedAt = Date.now()
-      const protocol: QueryEvent['protocol'] =
-        values.length > 0 ? 'prepared' : 'text'
+      const protocol: QueryEvent['protocol']
+        = values.length > 0 ? 'prepared' : 'text'
 
       const emitQueryEvent = (
         partial: Partial<Pick<QueryEvent, 'rowCount' | 'error'>> = {}
       ) => {
+        // Hot-path guard: skip building the event object entirely when no
+        // listener is attached. Object allocation + Date.now() per query on
+        // the hot path is pure waste when nobody observes the event.
+        if (this.listenerCount('query') === 0) return
         const error = partial.error
         this.emit('query', {
           sql,
@@ -678,9 +704,17 @@ export class Connection extends EventEmitter {
         this._sequenceId = 0
         if (values.length > 0) {
           void this._executePrepared(sql, values, timedResolve, timedReject)
-        } else {
+        }
+        else {
           this._executeTextQuery(sql, timedResolve, timedReject)
         }
+      }
+
+      // A destroyed/never-connected connection has no socket to emit 'close',
+      // so queued ops would hang forever — fail fast instead.
+      if (this._closed) {
+        timedReject(new Error('Connection is closed'))
+        return
       }
 
       if (!this._connected || this._current) {
@@ -689,7 +723,8 @@ export class Connection extends EventEmitter {
           resolve: timedResolve as (v: unknown) => void,
           reject: timedReject
         })
-      } else {
+      }
+      else {
         this._current = {
           start,
           resolve: timedResolve as (v: unknown) => void,
@@ -720,7 +755,8 @@ export class Connection extends EventEmitter {
     try {
       const stmt = await this._getPreparedStatement(sql)
       this._executeStmt(sql, stmt, values, resolve, reject)
-    } catch (err) {
+    }
+    catch (err) {
       this._finishCurrent()
       reject(err instanceof Error ? err : new Error(String(err)))
     }
@@ -757,11 +793,11 @@ export class Connection extends EventEmitter {
       this._sequenceId = 0
       this._sendPacket(preparePayload)
 
-      type PrepareState =
-        | 'prepare_response'
-        | 'param_defs'
-        | 'col_defs'
-        | 'done'
+      type PrepareState
+        = | 'prepare_response'
+          | 'param_defs'
+          | 'col_defs'
+          | 'done'
       let state: PrepareState = 'prepare_response'
       let stmtId = 0
       let numParams = 0
@@ -860,7 +896,7 @@ export class Connection extends EventEmitter {
     type ResultState = 'field_count' | 'columns' | 'rows'
     let state: ResultState = 'field_count'
     const columns: ColumnInfo[] = []
-    let columnKeys: string[] | undefined
+    let decoder: CompiledRowDecoder | undefined
     const rows: Record<string, unknown>[] = []
 
     let fieldCount = 0
@@ -898,7 +934,7 @@ export class Connection extends EventEmitter {
 
         if (isEof || isOk) {
           state = 'rows'
-          columnKeys = precomputeColumnKeys(columns)
+          decoder = compileRowDecoder(columns, this.options.types)
           return
         }
 
@@ -906,7 +942,7 @@ export class Connection extends EventEmitter {
 
         if (fieldCount > 0 && columns.length >= fieldCount) {
           state = 'rows'
-          columnKeys = precomputeColumnKeys(columns)
+          decoder = compileRowDecoder(columns, this.options.types)
         }
         return
       }
@@ -927,10 +963,13 @@ export class Connection extends EventEmitter {
           reject(decodeERR(payload))
           return
         }
+        if (decoder === undefined) {
+          decoder = compileRowDecoder(columns, this.options.types)
+        }
         rows.push(
           binary
-            ? decodeBinaryRow(payload, columns, this.options.types, columnKeys)
-            : decodeTextRow(payload, columns, this.options.types, columnKeys)
+            ? decodeBinaryRow(payload, columns, this.options.types)
+            : decodeCompiledRow(payload, decoder)
         )
       }
     }
@@ -992,13 +1031,19 @@ export class Connection extends EventEmitter {
         }
       }
 
+      if (this._closed) {
+        reject(new Error('Connection is closed'))
+        return
+      }
+
       if (!this._connected || this._current) {
         this._queue.push({
           start,
           resolve: resolve as (v: unknown) => void,
           reject
         })
-      } else {
+      }
+      else {
         this._current = {
           start,
           resolve: resolve as (v: unknown) => void,
@@ -1014,7 +1059,7 @@ export class Connection extends EventEmitter {
     return new Promise((resolve, reject) => {
       const start = () => {
         this._sequenceId = 0
-        this._sendPacket(Buffer.from([Commands.COM_RESET_CONNECTION]))
+        this._sendPacket(buildResetConnectionPayload())
         this._current!.handler = (packet: Packet) => {
           const { payload } = packet
           this._finishCurrent()
@@ -1029,13 +1074,19 @@ export class Connection extends EventEmitter {
         }
       }
 
+      if (this._closed) {
+        reject(new Error('Connection is closed'))
+        return
+      }
+
       if (!this._connected || this._current) {
         this._queue.push({
           start,
           resolve: resolve as (v: unknown) => void,
           reject
         })
-      } else {
+      }
+      else {
         this._current = {
           start,
           resolve: resolve as (v: unknown) => void,
@@ -1047,6 +1098,17 @@ export class Connection extends EventEmitter {
   }
 
   end(): Promise<void> {
+    // Graceful close: inform the server via COM_QUIT so it releases the
+    // session immediately instead of reaping it at wait_timeout.
+    const socket = this._socket
+    if (socket && !socket.destroyed && socket.writable) {
+      try {
+        this._sendPacket(Buffer.from([Commands.COM_QUIT]))
+      }
+      catch {
+        // Socket died mid-write: fall through to destroy.
+      }
+    }
     this.destroy()
     return Promise.resolve()
   }

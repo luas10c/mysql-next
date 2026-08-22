@@ -5,7 +5,6 @@ import type {
 } from '@jest/environment'
 import { config } from 'dotenv'
 import { join } from 'node:path'
-import { existsSync } from 'node:fs'
 
 import { mysql } from '../src/index'
 
@@ -52,7 +51,8 @@ export default class JestEnvironment extends NodeEnvironment {
 
       try {
         await adminSql`CREATE DATABASE IF NOT EXISTS ${adminSql.identifier(databaseName)}`
-      } finally {
+      }
+      finally {
         await adminSql.end()
       }
 
@@ -65,10 +65,12 @@ export default class JestEnvironment extends NodeEnvironment {
             email VARCHAR(255) NOT NULL
           )
         `)}`
-      } finally {
+      }
+      finally {
         await sql.end()
       }
-    } catch (err) {
+    }
+    catch (err) {
       console.warn('Integration environment setup skipped or failed:', (err as Error).message)
     }
   }
@@ -82,7 +84,8 @@ export default class JestEnvironment extends NodeEnvironment {
 
         try {
           await sql`DROP TABLE IF EXISTS ${sql.identifier(INTEGRATION_TABLE)}`
-        } finally {
+        }
+        finally {
           await sql.end().catch(() => undefined)
         }
 
@@ -90,10 +93,12 @@ export default class JestEnvironment extends NodeEnvironment {
 
         try {
           await adminSql`DROP DATABASE IF EXISTS ${adminSql.identifier(databaseName)}`
-        } finally {
+        }
+        finally {
           await adminSql.end().catch(() => undefined)
         }
-      } catch {
+      }
+      catch {
         // ignore teardown errors
       }
     }

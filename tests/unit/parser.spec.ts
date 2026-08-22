@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from '@jest/globals'
 
 import { PacketParser } from '#/protocol/packet-parser'
 import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '#/protocol/buffer-writer'
+import type { Packet } from '#/protocol/packet-parser'
 
 describe('PacketParser', () => {
   it('parses complete packets from one chunk', () => {
@@ -95,6 +96,41 @@ describe('PacketParser', () => {
 
     parser.push(buildPacket(Buffer.from('test'), 1))
     expect(onPacket).toHaveBeenCalledWith({ sequenceId: 1, payload: Buffer.from('test') })
+  })
+
+  it('dispatches each packet exactly once when callback and listener are both attached', () => {
+    const onPacket = jest.fn()
+    const listener = jest.fn()
+    const parser = new PacketParser(onPacket)
+    parser.on('packet', listener)
+
+    parser.push(buildPacket(Buffer.from('ab'), 3))
+
+    expect(onPacket).toHaveBeenCalledTimes(1)
+    expect(listener).toHaveBeenCalledTimes(1)
+    // Callback receives a reusable envelope; listeners get their own object.
+    const cbPacket = onPacket.mock.calls[0][0] as Packet
+    const listenerPacket = listener.mock.calls[0][0] as Packet
+    expect(cbPacket.sequenceId).toBe(listenerPacket.sequenceId)
+    expect(cbPacket.payload).toEqual(listenerPacket.payload)
+  })
+
+  it('does nothing when no callback or listeners are attached', () => {
+    const parser = new PacketParser()
+
+    expect(() => parser.push(buildPacket(Buffer.from('a'), 0))).not.toThrow()
+  })
+
+  it('rejects accumulated packets exceeding the configured max total size', () => {
+    const parser = new PacketParser(undefined, MAX_PACKET_PAYLOAD_LENGTH - 1)
+    const onPacket = jest.fn()
+    parser.on('packet', onPacket)
+
+    const chunk = Buffer.alloc(MAX_PACKET_PAYLOAD_LENGTH, 0x61)
+    expect(() => parser.push(buildPacket(chunk, 0))).toThrow(
+      'Received packet larger than max allowed size'
+    )
+    expect(onPacket).not.toHaveBeenCalled()
   })
 
   it('keeps remaining partial packet data buffered after parsing complete packet', () => {

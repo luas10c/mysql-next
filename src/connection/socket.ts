@@ -1,9 +1,9 @@
 import { createConnection, type Socket } from 'node:net'
-import {
-  connect as createTlsConnection,
-  type ConnectionOptions as TlsConnectionOptions,
-  type TLSSocket
+import type {
+  ConnectionOptions as TlsConnectionOptions,
+  TLSSocket
 } from 'node:tls'
+import * as tls from 'node:tls'
 
 export type AnySocket = Socket | TLSSocket
 
@@ -25,9 +25,10 @@ export function createNetSocket(options: SocketOptions): AnySocket {
 }
 
 export function createTlsSocket(
-  options: TlsConnectionOptions & { socket: AnySocket; host: string }
+  options: TlsConnectionOptions & { socket: AnySocket, host: string }
 ): TLSSocket {
-  return createTlsConnection(options)
+  // Namespace access (not a destructured binding) keeps this mockable in tests.
+  return tls.connect(options)
 }
 
 export function upgradeSocketToTls(

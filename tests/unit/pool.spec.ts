@@ -2,7 +2,7 @@ import { jest, describe, it, expect } from '@jest/globals'
 
 import { Pool } from '#/pool'
 import { Connection } from '#/connection'
-import type { QueryResult } from '#/connection'
+import type { QueryResult } from '#/types'
 
 interface FakeConnection {
   reset: () => Promise<void>
@@ -24,7 +24,7 @@ interface WaiterEntry {
 type PoolInternals = {
   _closed: boolean
   _active: Set<Connection>
-  _idle: Array<{ conn: Connection; timer: ReturnType<typeof setTimeout> }>
+  _idle: Array<{ conn: Connection, timer: ReturnType<typeof setTimeout> }>
   _resetting: Set<Connection>
   _waiting: WaiterEntry[]
   _createConnection(): Promise<Connection>
@@ -32,8 +32,8 @@ type PoolInternals = {
   _removeIdle(conn: Connection): void
 }
 
-type TestConnection = Connection &
-  FakeConnection & {
+type TestConnection = Connection
+  & FakeConnection & {
     query?: (sql: string, values?: unknown[]) => Promise<QueryResult>
   }
 
@@ -179,7 +179,7 @@ describe('Pool release lifecycle', () => {
     const recoverPool = new Pool({ max: 1 })
     const recoverInternals = asPoolWithInternals(recoverPool)
     const badIdle = asTestConnection(createFakeConnection())
-    badIdle.socket.destroyed = true
+    ;(badIdle.socket as { destroyed: boolean }).destroyed = true
     recoverInternals._idle.push({
       conn: badIdle,
       timer: setTimeout(() => {}, 1)
@@ -189,8 +189,50 @@ describe('Pool release lifecycle', () => {
     expect(await recoverPool.acquire()).toBe(freshAfterDead)
   })
 
-  it('resets the session before returning a connection to idle', async () => {
+  it('skips session reset and returns the connection straight to idle by default', async () => {
     const pool = new Pool({})
+    const conn = asTestConnection(createFakeConnection())
+    const drain = jest.fn()
+    pool.on('drain', drain)
+
+    pool._active.add(conn)
+    pool.release(conn)
+
+    expect(conn.reset).not.toHaveBeenCalled()
+    expect(pool.idleCount).toBe(1)
+    // Idle connections keep their socket parked but alive.
+    expect(conn.socket.unref).toHaveBeenCalled()
+  })
+
+  it('hands a released connection directly to a waiting consumer without reset', async () => {
+    const pool = new Pool({ max: 1 })
+    const internals = asPoolWithInternals(pool)
+    const holder = asTestConnection(createFakeConnection())
+    internals._active.add(holder) // saturate the pool so acquire must wait
+
+    const acquirePromise = pool.acquire()
+    const conn = asTestConnection(createFakeConnection())
+    internals._active.add(conn)
+    pool.release(conn)
+
+    await expect(acquirePromise).resolves.toBe(conn)
+    expect(conn.reset).not.toHaveBeenCalled()
+    expect(pool.idleCount).toBe(0)
+  })
+
+  it('destroys instead of idling when releasing after close', () => {
+    const pool = new Pool({})
+    ;(pool as unknown as { _closed: boolean })._closed = true
+    const conn = asTestConnection(createFakeConnection())
+
+    pool.release(conn)
+
+    expect(conn.destroy).toHaveBeenCalled()
+    expect(pool.idleCount).toBe(0)
+  })
+
+  it('resets the session before returning a connection to idle when enabled', async () => {
+    const pool = new Pool({ resetOnRelease: true })
     const conn = asTestConnection(createFakeConnection())
 
     pool._active.add(conn)
@@ -201,8 +243,25 @@ describe('Pool release lifecycle', () => {
     expect(pool.idleCount).toBe(1)
   })
 
+  it('ignores duplicate release calls while a connection is recycling', async () => {
+    const pool = new Pool({ resetOnRelease: true })
+    const conn = asTestConnection(createFakeConnection())
+    pool._active.add(conn)
+
+    // Double-release must not recycle the socket twice, otherwise the same
+    // connection would be handed to two consumers simultaneously.
+    pool.release(conn)
+    pool.release(conn)
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(conn.reset).toHaveBeenCalledTimes(1)
+    expect(pool.idleCount).toBe(1)
+  })
+
   it('waits for recycle before reusing a released connection when max is 1', async () => {
-    const pool = new Pool({ max: 1 })
+    const pool = new Pool({ max: 1, resetOnRelease: true })
     const internals = asPoolWithInternals(pool)
     const conn = asTestConnection(createFakeConnection())
     const createConnection = jest.spyOn(internals, '_createConnection')
@@ -227,7 +286,7 @@ describe('Pool release lifecycle', () => {
   })
 
   it('destroys the connection when reset fails', async () => {
-    const pool = new Pool({})
+    const pool = new Pool({ resetOnRelease: true })
     const drain = jest.fn()
     pool.on('drain', drain)
     const conn = {
@@ -245,7 +304,7 @@ describe('Pool release lifecycle', () => {
     expect(pool.idleCount).toBe(0)
     expect(drain).toHaveBeenCalled()
 
-    const busyPool = new Pool({})
+    const busyPool = new Pool({ resetOnRelease: true })
     const busyInternals = asPoolWithInternals(busyPool)
     busyInternals._active.add(asTestConnection(createFakeConnection()))
     const busyDrain = jest.fn()
@@ -404,7 +463,7 @@ describe('Pool release lifecycle', () => {
       if (event === 'error') noListenerHandler = handler
       return this
     })
-    const noListenerCreated = await noListenerInternals._createConnection()
+    await noListenerInternals._createConnection()
     expect(() => noListenerHandler?.(new Error('boom'))).not.toThrow()
 
     connect.mockRestore()

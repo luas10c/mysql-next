@@ -23,6 +23,24 @@ export function formatDateTime(value: Date): string {
 
 export type EscapableValue = SqlPrimitive
 
+// Single-pass escaping map covering the full MySQL client character escape set.
+// Escaping in one pass avoids allocating intermediate strings per rule and
+// closes gaps left by partial escape lists (\\b, \\t, NUL, Ctrl+Z, etc).
+const ESCAPE_MAP: Record<string, string> = {
+  '\\': '\\\\',
+  '\'': '\\\'',
+  '"': '\\"',
+  '\0': '\\0',
+  '\n': '\\n',
+  '\r': '\\r',
+  '\b': '\\b',
+  '\t': '\\t',
+  '\x1a': '\\Z'
+}
+
+// eslint-disable-next-line no-control-regex -- \x1a (Ctrl+Z) is part of the MySQL escape charset
+const ESCAPE_RE = /['"\\\0\n\r\b\t\x1a]/g
+
 export function escapeValue(val: EscapableValue): string {
   if (val === null || val === undefined) return 'NULL'
   if (typeof val === 'boolean') return String(Number(val))
@@ -36,14 +54,7 @@ export function escapeValue(val: EscapableValue): string {
   if (val instanceof Date) return `'${formatDateTime(val)}'`
   if (Buffer.isBuffer(val)) return `X'${val.toString('hex')}'`
 
-  return `'${String(val)
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\0/g, '\\0')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    // eslint-disable-next-line no-control-regex
-    .replace(/\x1a/g, '\\Z')}'`
+  return `'${String(val).replace(ESCAPE_RE, (ch) => ESCAPE_MAP[ch])}'`
 }
 
 export function escapeIdentifier(name: string): string {

@@ -41,10 +41,10 @@ export class BufferReader {
   }
 
   readUInt24LE(): number {
-    const val =
-      this.buffer[this.offset] |
-      (this.buffer[this.offset + 1] << 8) |
-      (this.buffer[this.offset + 2] << 16)
+    const val
+      = this.buffer[this.offset]
+        | (this.buffer[this.offset + 1] << 8)
+        | (this.buffer[this.offset + 2] << 16)
     this.offset += 3
     return val
   }
@@ -136,7 +136,7 @@ export function writeUInt24LE(buffer: Buffer, value: number, offset: number): vo
 export function readLengthEncodedInt(
   buffer: Buffer,
   offset: number
-): { value: number | null; bytesRead: number } {
+): { value: number | null, bytesRead: number } {
   const first = buffer[offset]
   if (first < 0xfb) return { value: first, bytesRead: 1 }
   if (first === 0xfc)
@@ -151,7 +151,7 @@ export function readLengthEncodedInt(
 export function readLengthEncodedString(
   buffer: Buffer,
   offset: number
-): { value: string | null; bytesRead: number } {
+): { value: string | null, bytesRead: number } {
   const { value: len, bytesRead } = readLengthEncodedInt(buffer, offset)
   if (len === null) return { value: null, bytesRead }
   return {
@@ -163,7 +163,7 @@ export function readLengthEncodedString(
 export function readNullTerminatedString(
   buffer: Buffer,
   offset: number
-): { value: string; bytesRead: number } {
+): { value: string, bytesRead: number } {
   const end = buffer.indexOf(0, offset)
   if (end === -1) {
     return {

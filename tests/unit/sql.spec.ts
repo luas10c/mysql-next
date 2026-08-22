@@ -29,6 +29,8 @@ describe('sql helpers', () => {
       'Unsafe SQL identifier'
     )
     expect(() => new SqlIdentifier('table.*')).toThrow('Unsafe SQL identifier')
+    expect(() => new SqlIdentifier('`users`')).toThrow('Unsafe SQL identifier')
+    expect(() => new SqlIdentifier('us`ers')).toThrow('Unsafe SQL identifier')
     expect(escapeIdentifier('users.id')).toBe('`users`.`id`')
   })
 
@@ -40,10 +42,10 @@ describe('sql helpers', () => {
     expect(escapeValue(10)).toBe('10')
     expect(escapeValue(10n)).toBe('10')
     expect(escapeValue(new Date(2024, 0, 2, 3, 4, 5))).toBe(
-      "'2024-01-02 03:04:05'"
+      '\'2024-01-02 03:04:05\''
     )
-    expect(escapeValue(Buffer.from([0xab]))).toBe("X'ab'")
-    expect(escapeValue("a'b")).toBe("'a\\'b'")
+    expect(escapeValue(Buffer.from([0xab]))).toBe('X\'ab\'')
+    expect(escapeValue('a\'b')).toBe('\'a\\\'b\'')
     expect(() => escapeValue(Number.NaN)).toThrow(
       'Non-finite numbers cannot be used in SQL'
     )

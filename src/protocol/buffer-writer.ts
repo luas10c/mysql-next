@@ -4,7 +4,9 @@ export class BufferWriter {
   private buffer: Buffer
   public offset: number
 
-  constructor(initialCapacity = 65536) {
+  // 4KB covers the vast majority of parameter payloads; ensureCapacity()
+  // doubles on demand, so oversized writes pay only one realloc.
+  constructor(initialCapacity = 4096) {
     this.buffer = Buffer.allocUnsafe(initialCapacity)
     this.offset = 0
   }
@@ -82,13 +84,16 @@ export class BufferWriter {
   writeLengthEncodedInt(value: number): void {
     if (value < 0xfb) {
       this.writeUInt8(value)
-    } else if (value <= 0xffff) {
+    }
+    else if (value <= 0xffff) {
       this.writeUInt8(0xfc)
       this.writeUInt16LE(value)
-    } else if (value <= 0xffffff) {
+    }
+    else if (value <= 0xffffff) {
       this.writeUInt8(0xfd)
       this.writeUInt24LE(value)
-    } else {
+    }
+    else {
       this.writeUInt8(0xfe)
       this.writeBigInt64LE(BigInt(value))
     }
