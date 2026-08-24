@@ -677,6 +677,39 @@ describe('Connection runtime helpers', () => {
     )
   })
 
+  it('decodes small single-column binary rows instead of treating them as end-of-rows', () => {
+    const connection = new Connection({}) as unknown as ConnTestDouble
+    connection._current = { handler: null }
+    connection._finishCurrent = jest.fn()
+    connection._closeStmt = jest.fn()
+    const resolve = jest.fn()
+    connection._readQueryResult(
+      'SELECT id FROM t WHERE username = ?',
+      resolve,
+      jest.fn(),
+      true,
+      { id: 1, sql: 'SELECT', params: [], columns: [], cached: false, lastUsedAt: 1 }
+    )
+
+    connection._current!.handler!(packet(0, [0x01]))
+    connection._current!.handler!(packet(1, columnDef(Types.LONG, 'id')))
+    // Binary row: header 0x00 + null bitmap 0x00 + int32 LE (id = 2) -> 6 bytes.
+    // It must NOT be mistaken for an end-of-rows OK packet despite its size.
+    connection._current!.handler!(
+      packet(2, [0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+    )
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF): exact 7-byte wire shape.
+    connection._current!.handler!(
+      packet(3, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+    )
+
+    expect(resolve).toHaveBeenCalledTimes(1)
+    const [result] = resolve.mock.calls[0] as unknown as [
+      Record<string, unknown>[]
+    ]
+    expect([...result]).toEqual([{ id: 2 }])
+  })
+
   it('sends text queries, stmt execute packets and closes statements', () => {
     const connection = new Connection({}) as unknown as ConnTestDouble
     connection._sendPacket = jest.fn()
@@ -887,7 +920,11 @@ describe('Connection runtime helpers', () => {
     colOkConn._current!.handler!(packet(0, [1]))
     colOkConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
     colOkConn._current!.handler!(packet(2, [1, 49]))
-    colOkConn._current!.handler!(packet(3, [0x00]))
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF):
+    // [0x00][affected_rows=0][insert_id=0][status=0x0002][warnings=0]
+    colOkConn._current!.handler!(
+      packet(3, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+    )
     expect(colResolve).toHaveBeenCalled()
 
     const colEofConn = new Connection({}) as unknown as ConnTestDouble
@@ -919,7 +956,10 @@ describe('Connection runtime helpers', () => {
     )
     colStateConn._current!.handler!(packet(0, [1]))
     colStateConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
-    colStateConn._current!.handler!(packet(2, [0x00]))
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF), full 7-byte shape.
+    colStateConn._current!.handler!(
+      packet(2, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+    )
     expect(colStateResolve).toHaveBeenCalled()
 
     const okConn = new Connection({}) as unknown as ConnTestDouble

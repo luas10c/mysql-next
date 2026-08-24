@@ -949,9 +949,18 @@ export class Connection extends EventEmitter {
 
       if (state === 'rows') {
         const isEof = payload[0] === 0xfe && payload.length < 9
-        const isOk = payload[0] === 0x00 && payload.length < 9
+        // Binary result rows also start with 0x00 (row header), so an
+        // end-of-rows OK packet must match its exact wire shape:
+        // [0x00][affected_rows lenenc=0][insert_id lenenc=0][status:2][warnings:2]
+        // (CLIENT_DEPRECATE_EOF negotiated, no CLIENT_SESSION_TRACK).
+        // A length-only heuristic (<9) misclassifies small single-column rows.
+        const isOkTerminator
+          = payload[0] === 0x00
+            && payload.length === 7
+            && payload[1] === 0x00
+            && payload[2] === 0x00
 
-        if (isEof || isOk) {
+        if (isEof || isOkTerminator) {
           this._finishCurrent()
           if (stmt && !stmt.cached) this._closeStmt(stmt.id)
           const result = buildQueryRows(rows, columns)
