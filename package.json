@@ -1,7 +1,7 @@
 {
   "name": "mysql-next",
-  "description": "A fast, feature-rich MySQL client for Node.js",
-  "version": "0.2.1",
+  "description": "🚀 A fast, feature-rich MySQL client for Node.js",
+  "version": "0.2.2",
   "keywords": [
     "driver",
     "mysql",
