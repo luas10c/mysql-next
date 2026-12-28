@@ -1,13 +1,17 @@
-<img src="https://github.com/luas10c/mysql-next/blob/main/mysql.png?raw=true" alt="mysql-next" width="344" align="left" hspace="18" />
+<img src="https://github.com/luas10c/mysql-next/blob/main/mysql.png?raw=true" alt="mysql-next" width="344" align="left" />
 
-- [Fast full-featured MySQL client for Node.js](https://github.com/luas10c/mysql-next)
-- 🏷️ ES6 Tagged Template
-- 🎯 Simple surface API
-- 🧩 Dynamic query support
-- 🔌 TCP, pooling, TLS
-- 🧠 Typed results
+<table align="right"><tr><td>
+  <ul>
+    <li><a href="https://github.com/luas10c/mysql-next">A fast, feature-rich MySQL client for Node.js</a></li>
+    <li>🏷️ ES6 Tagged Template</li>
+    <li>🎯 Simple surface API</li>
+    <li>🧩 Dynamic query support</li>
+    <li>🔌 TCP, pooling, TLS</li>
+    <li>🧠 Typed results</li>
+  </ul>
+</td></tr></table>
 
-<br clear="left" />
+<br clear="all" />
 
 ### Installation
 
