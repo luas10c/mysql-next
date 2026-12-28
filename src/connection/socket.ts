@@ -1,4 +1,4 @@
-import { createConnection, type Socket } from 'node:net'
+import { createConnection, isIP, type Socket } from 'node:net'
 import type {
   ConnectionOptions as TlsConnectionOptions,
   TLSSocket
@@ -43,7 +43,8 @@ export function upgradeSocketToTls(
       ...options,
       socket,
       host,
-      servername: options.servername ?? host
+      // SNI must be a DNS name; sending an IP triggers DEP0123.
+      servername: options.servername ?? (isIP(host) ? undefined : host)
     })
 
     const handleError = (err: Error) => {

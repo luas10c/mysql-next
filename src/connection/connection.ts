@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { isIP } from 'node:net'
 import type { TLSSocket } from 'node:tls'
 import { PacketParser, type Packet } from '../protocol/packet-parser'
 import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '../protocol/buffer-writer'
@@ -150,6 +151,8 @@ export class Connection extends EventEmitter {
   private _connected = false
   private _closed = false
   private _connectStarted = false
+  private _inTransaction = false
+  private _sessionAltered = false
   private _secure = false
   private _sequenceId = 0
   private _handshakeInfo: HandshakeInfo | null = null
@@ -193,11 +196,20 @@ export class Connection extends EventEmitter {
     return this._closed
   }
 
+  get inTransaction(): boolean {
+    return this._inTransaction
+  }
+
+  get sessionAltered(): boolean {
+    return this._sessionAltered
+  }
+
   private get _decodeOptions() {
     return {
       bigintMode: this.options.bigintMode,
       dateStrings: this.options.dateStrings,
-      timezone: this.options.timezone
+      timezone: this.options.timezone,
+      rowsAsArray: this.options.rowsAsArray
     }
   }
 
@@ -488,7 +500,9 @@ export class Connection extends EventEmitter {
         ...sslOptions,
         socket,
         host,
-        servername: (sslOptions as { servername?: string }).servername ?? host
+        servername:
+          (sslOptions as { servername?: string }).servername
+          ?? (isIP(host) ? undefined : host)
       })
         .then((tlsSocket) => {
           this._secure = true
@@ -763,6 +777,7 @@ export class Connection extends EventEmitter {
 
       const start = () => {
         this._sequenceId = 0
+        if (/^\s*(?:SET|USE)\b/i.test(sql)) this._sessionAltered = true
         if (values.length > 0 && this.options.prepare === false) {
           this._executeInlineQuery(sql, values, timedResolve, timedReject)
         }
@@ -1003,6 +1018,8 @@ export class Connection extends EventEmitter {
 
     // Returns true when the query is fully done (resolve already called).
     const finishResult = (result: QueryResult, statusFlags: number): boolean => {
+      this._inTransaction
+        = (statusFlags & ServerStatus.SERVER_STATUS_IN_TRANS) !== 0
       results.push(result)
       if (statusFlags & ServerStatus.SERVER_MORE_RESULTS_EXISTS) {
         resetResult()
@@ -1213,6 +1230,9 @@ export class Connection extends EventEmitter {
     return new Promise((resolve, reject) => {
       const start = () => {
         this._sequenceId = 0
+        // Clear the statement cache before the reset runs so queued
+        // prepared queries re-prepare instead of reusing dead statements.
+        this._invalidatePreparedStatements()
         this._sendPacket(buildResetConnectionPayload())
         this._current!.handler = (packet: Packet) => {
           const { payload } = packet
@@ -1220,6 +1240,8 @@ export class Connection extends EventEmitter {
 
           if (payload[0] === 0x00) {
             this._invalidatePreparedStatements()
+            this._sessionAltered = false
+            this._inTransaction = false
             resolve()
             return
           }

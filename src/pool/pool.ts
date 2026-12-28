@@ -312,7 +312,14 @@ export class Pool extends EventEmitter {
     // Fast path: hand the connection straight back without a server round
     // trip. Session state survives between borrows, which keeps prepared
     // statement caches warm — matching mainstream driver defaults.
-    if (!this._resetOnRelease) {
+    // Exception: a connection left inside a transaction or with altered
+    // session state (SET/USE) is always reset before reuse.
+    const needsReset
+      = this._resetOnRelease
+        || (conn as Connection & { inTransaction?: boolean }).inTransaction
+        || (conn as Connection & { sessionAltered?: boolean })
+          .sessionAltered
+    if (!needsReset) {
       this._handOff(conn)
       this._recycling.delete(conn)
       return

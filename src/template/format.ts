@@ -28,23 +28,11 @@ export function formatDateTime(value: Date): string {
 
 export type EscapableValue = SqlPrimitive
 
-// Single-pass escaping map covering the full MySQL client character escape set.
-// Escaping in one pass avoids allocating intermediate strings per rule and
-// closes gaps left by partial escape lists (\\b, \\t, NUL, Ctrl+Z, etc).
-const ESCAPE_MAP: Record<string, string> = {
-  '\\': '\\\\',
-  '\'': '\\\'',
-  '"': '\\"',
-  '\0': '\\0',
-  '\n': '\\n',
-  '\r': '\\r',
-  '\b': '\\b',
-  '\t': '\\t',
-  '\x1a': '\\Z'
-}
-
-// eslint-disable-next-line no-control-regex -- \x1a (Ctrl+Z) is part of the MySQL escape charset
-const ESCAPE_RE = /['"\\\0\n\r\b\t\x1a]/g
+// Quote/backslash escaping that stays safe even under
+// sql_mode=NO_BACKSLASH_ESCAPES: doubling the quote is recognized in
+// both modes, and doubling backslashes can never break out of the
+// literal (it only changes the stored value under that mode).
+const ESCAPE_RE = /\\|'/g
 
 export function escapeValue(val: EscapableValue): string {
   if (val === null || val === undefined) return 'NULL'
@@ -59,7 +47,7 @@ export function escapeValue(val: EscapableValue): string {
   if (val instanceof Date) return `'${formatDateTime(val)}'`
   if (Buffer.isBuffer(val)) return `X'${val.toString('hex')}'`
 
-  return `'${String(val).replace(ESCAPE_RE, (ch) => ESCAPE_MAP[ch])}'`
+  return `'${String(val).replace(ESCAPE_RE, (ch) => ch + ch)}'`
 }
 
 export function escapeIdentifier(name: string): string {

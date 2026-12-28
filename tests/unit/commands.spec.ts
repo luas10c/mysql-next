@@ -124,5 +124,9 @@ describe('Commands module', () => {
     expect(inferCommand('SELECT * FROM users')).toBe('SELECT')
     expect(inferCommand('  INSERT INTO users...')).toBe('INSERT')
     expect(inferCommand('   ')).toBe('UNKNOWN')
+    // B19 regression: leading comments are skipped.
+    expect(inferCommand('/* comment */ SELECT 1')).toBe('SELECT')
+    expect(inferCommand('-- note\nUPDATE t SET a = 1')).toBe('UPDATE')
+    expect(inferCommand('# note\nDELETE FROM t')).toBe('DELETE')
   })
 })

@@ -11,6 +11,22 @@ export interface DecodeOptions {
   bigintMode?: BigIntMode
   dateStrings?: boolean
   timezone?: string
+  rowsAsArray?: boolean
+}
+
+/** Assign a cell without invoking setters, so a column literally named
+ * `__proto__` becomes an own property instead of mutating the prototype. */
+export function setRowCell(
+  row: Record<string, unknown>,
+  key: string,
+  value: unknown
+): void {
+  Object.defineProperty(row, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  })
 }
 
 export function castBigIntValue(value: bigint, mode: BigIntMode = 'safe'): number | bigint {
@@ -188,27 +204,27 @@ export function decodeTextRow(
   columnKeys?: string[],
   decodeOptions: DecodeOptions = {}
 ): Row {
-  const row: Row = {}
+  const row: Row = decodeOptions.rowsAsArray ? ([] as unknown as Row) : {}
   let offset = 0
   const keys = columnKeys ?? precomputeColumnKeys(columns)
 
   for (let i = 0; i < columns.length; i++) {
-    const key = keys[i]
+    const key = decodeOptions.rowsAsArray ? String(i) : keys[i]
     const col = columns[i]
 
     if (payload[offset] === 0xfb) {
-      row[key] = null
+      setRowCell(row, key, null)
       offset += 1
     }
     else if (isBinaryColumn(col)) {
       const { value, bytesRead } = readLengthEncodedBytes(payload, offset)
       offset += bytesRead
-      row[key] = value
+      setRowCell(row, key, value)
     }
     else {
       const { value, bytesRead } = readLengthEncodedString(payload, offset)
       offset += bytesRead
-      row[key] = castTextValue(value, col, typeParsers, decodeOptions)
+      setRowCell(row, key, castTextValue(value, col, typeParsers, decodeOptions))
     }
   }
 
@@ -230,6 +246,7 @@ export type CellReader = (
 export interface CompiledRowDecoder {
   keys: string[]
   readers: CellReader[]
+  rowsAsArray?: boolean
 }
 
 function readTextCell(
@@ -408,17 +425,23 @@ export function compileRowDecoder(
   typeParsers: MysqlTypeParsers = {},
   decodeOptions: DecodeOptions = {}
 ): CompiledRowDecoder {
-  const keys = precomputeColumnKeys(columns)
+  const keys = decodeOptions.rowsAsArray
+    ? columns.map((_, i) => String(i))
+    : precomputeColumnKeys(columns)
   const readers = columns.map((col, i) =>
     compileCellReader(col, typeParsers, keys[i], decodeOptions))
-  return { keys, readers }
+  return { keys, readers, rowsAsArray: decodeOptions.rowsAsArray }
 }
 
 export function decodeCompiledRow(
   payload: Buffer,
   decoder: CompiledRowDecoder
 ): Row {
-  const row: Row = {}
+  // Null-prototype rows make a column named "__proto__" an ordinary own
+  // property instead of mutating the row's prototype (B17).
+  const row: Row = decoder.rowsAsArray
+    ? ([] as unknown as Row)
+    : (Object.create(null) as Row)
   let offset = 0
   const { readers } = decoder
   for (let i = 0; i < readers.length; i++) {

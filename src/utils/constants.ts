@@ -9,6 +9,7 @@ export const Commands = {
 } as const
 
 export const ServerStatus = {
+  SERVER_STATUS_IN_TRANS: 0x0001,
   SERVER_MORE_RESULTS_EXISTS: 0x0008
 } as const
 

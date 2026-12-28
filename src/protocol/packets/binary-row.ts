@@ -8,6 +8,7 @@ import {
   parseTimezoneOffset,
   precomputeColumnKeys,
   readLengthEncodedBytes,
+  setRowCell,
   type DecodeOptions
 } from './text-row'
 
@@ -192,7 +193,7 @@ export function decodeBinaryRow(
   typeParsers: MysqlTypeParsers = {},
   decodeOptions: DecodeOptions = {}
 ): Row {
-  const row: Row = {}
+  const row: Row = decodeOptions.rowsAsArray ? ([] as unknown as Row) : {}
   let offset = 1
 
   const nullBitmapSize = Math.ceil((columns.length + 2) / 8)
@@ -201,13 +202,13 @@ export function decodeBinaryRow(
   const keys = precomputeColumnKeys(columns)
 
   for (let i = 0; i < columns.length; i++) {
-    const key = keys[i]
+    const key = decodeOptions.rowsAsArray ? String(i) : keys[i]
 
     const byteIndex = Math.floor((i + 2) / 8)
     const bitIndex = (i + 2) % 8
 
     if (nullBitmap[byteIndex] & (1 << bitIndex)) {
-      row[key] = null
+      setRowCell(row, key, null)
       continue
     }
 
@@ -218,7 +219,7 @@ export function decodeBinaryRow(
       typeParsers,
       decodeOptions
     )
-    row[key] = value
+    setRowCell(row, key, value)
     offset += bytesRead
   }
 

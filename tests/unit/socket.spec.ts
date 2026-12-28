@@ -80,6 +80,8 @@ describe('socket helpers', () => {
     fakeTlsSocket.emit('secureConnect')
     await fallbackPromise
     expect(capturedOpts[1]?.host).toBe('127.0.0.1')
+    // S9 regression: IP hosts get no SNI servername.
+    expect(capturedOpts[1]?.servername).toBeUndefined()
 
     const failSocket = new FakeSocket()
     const tlsFactoryFail = (() =>

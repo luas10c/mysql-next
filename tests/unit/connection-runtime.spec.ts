@@ -1408,7 +1408,7 @@ describe('Connection runtime helpers', () => {
       }
     )
     await conn.query('SELECT ?', ['o\'reilly'])
-    expect(seen[0]).toContain('o\\\'reilly')
+    expect(seen[0]).toContain('o\'\'reilly')
     await expect(conn.query('SELECT ?', [1, 2])).rejects.toThrow(
       'Parameter count mismatch'
     )

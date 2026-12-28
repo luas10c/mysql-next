@@ -750,6 +750,35 @@ describe('binary columns (C5 regression)', () => {
   })
 })
 
+describe('row shapes (B17 regression)', () => {
+  it('keeps a __proto__ column as an own property', () => {
+    const row = decodeTextRow(encodeTextValue('x'), [
+      createColumn('__proto__', Types.VAR_STRING)
+    ])
+    expect(Object.prototype.hasOwnProperty.call(row, '__proto__')).toBe(true)
+    expect(row['__proto__']).toBe('x')
+    expect(Object.getPrototypeOf(row)).toBe(Object.prototype)
+  })
+
+  it('returns array rows when rowsAsArray is enabled', () => {
+    const payload = Buffer.concat([
+      encodeTextValue('1'),
+      encodeTextValue('two')
+    ])
+    const columns = [
+      createColumn('id', Types.LONG),
+      createColumn('name', Types.VAR_STRING)
+    ]
+    const row = decodeTextRow(payload, columns, {}, undefined, {
+      rowsAsArray: true
+    })
+    expect([...(row as unknown as unknown[])]).toEqual([1, 'two'])
+
+    const compiled = compileRowDecoder(columns, {}, { rowsAsArray: true })
+    expect([...(decodeCompiledRow(payload, compiled) as unknown as unknown[])]).toEqual([1, 'two'])
+  })
+})
+
 describe('bigint modes, float and datetime truncation (B7/B8/B9)', () => {
   it('applies one bigintMode rule in both protocols', () => {
     const col = [createColumn('big', Types.LONGLONG)]

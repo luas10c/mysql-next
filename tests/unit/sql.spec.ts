@@ -45,7 +45,8 @@ describe('sql helpers', () => {
       '\'2024-01-02 03:04:05\''
     )
     expect(escapeValue(Buffer.from([0xab]))).toBe('X\'ab\'')
-    expect(escapeValue('a\'b')).toBe('\'a\\\'b\'')
+    // S7 regression: quotes are doubled, safe under NO_BACKSLASH_ESCAPES.
+    expect(escapeValue('a\'b')).toBe('\'a\'\'b\'')
     expect(() => escapeValue(Number.NaN)).toThrow(
       'Non-finite numbers cannot be used in SQL'
     )

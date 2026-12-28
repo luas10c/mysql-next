@@ -52,6 +52,9 @@ export interface ConnectionOptions {
   queryTimeout?: number
   /** Enable TCP keepalive with this initial delay in ms (default 10000). */
   keepAlive?: number | false
+  /** Return rows as arrays instead of objects (avoids duplicate-column
+   * overwrites). */
+  rowsAsArray?: boolean
 }
 
 export interface PoolOptions extends ConnectionOptions {
