@@ -133,6 +133,11 @@ describe('sql helpers', () => {
       new SqlFragment('`name` = ?', ['a'])
     )
     expect(() => sql({})).toThrow('Empty object passed to sql()')
+    expect(() => sql([[1] as never])).toThrow('sql([...])')
+    expect(() => escapeValue(new Date(Number.NaN))).toThrow('Invalid Date')
+    expect(escapeValue(new Date(2024, 0, 2, 3, 4, 5, 250))).toBe(
+      '\'2024-01-02 03:04:05.250\''
+    )
     expect(() => (sql as unknown as (value: number) => unknown)(1)).toThrow(
       'sql() expects an object or array'
     )

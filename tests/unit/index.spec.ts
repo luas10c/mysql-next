@@ -216,8 +216,20 @@ describe('index api', () => {
     await expect(reserved`SELECT 1`).rejects.toThrow(
       'Connection handle already released'
     )
+    await expect(reserved.ping()).rejects.toThrow(
+      'Connection handle already released'
+    )
+    await expect(reserved.begin(async () => 1)).rejects.toThrow(
+      'Connection handle already released'
+    )
 
     const direct = await sql.connect()
+    jest
+      .spyOn(Connection.prototype, 'query')
+      .mockImplementation(async (sqlText: string) =>
+        sqlText.startsWith('SELECT') ? ([{ ok: true }] as never) : ([] as never))
+    const directTx = await direct.begin(async (tx) => tx`SELECT 1 AS ok`)
+    expect(directTx).toEqual([{ ok: true }])
     const queryListener = jest.fn()
     const errorListener = jest.fn()
     sql.on('query', queryListener)

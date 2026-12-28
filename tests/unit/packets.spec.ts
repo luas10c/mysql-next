@@ -16,6 +16,7 @@ import { FieldFlags, Types } from '#/utils/constants'
 import { writeLengthEncodedString } from '#/protocol/buffer-writer'
 import { MySQLError } from '#/errors/mysql-error'
 import { parseConnectionString } from '#/index'
+import { encryptCachingSha2Password } from '#/protocol/auth'
 
 function createColumn(name: string, columnType: number): ColumnInfo {
   return {
@@ -844,6 +845,221 @@ describe('bigint modes, float and datetime truncation (B7/B8/B9)', () => {
       { timezone: '+02:00' }
     ) as { ts: Date }
     expect(utc.ts.toISOString()).toBe('2024-01-01T10:00:00.000Z')
+  })
+})
+
+describe('additional decoder branches', () => {
+  it('decodes remaining binary types through readBinaryValue', () => {
+    const col = (type: number, flags = 0) => ({
+      ...createColumn('x', type),
+      flags
+    })
+    expect(readBinaryValue(Buffer.from([0x34, 0x12]), 0, col(Types.SHORT)).value).toBe(0x1234)
+    expect(readBinaryValue(Buffer.from([0x34, 0x12]), 0, col(Types.YEAR)).value).toBe(0x1234)
+    expect(readBinaryValue(Buffer.from([0xff, 0xff, 0xff, 0x7f]), 0, col(Types.INT24)).value).toBe(0x7fffffff)
+    const dbl = Buffer.alloc(8)
+    dbl.writeDoubleLE(2.5)
+    expect(readBinaryValue(dbl, 0, col(Types.DOUBLE)).value).toBe(2.5)
+    const inf = Buffer.alloc(4)
+    inf.writeFloatLE(Infinity)
+    expect(readBinaryValue(inf, 0, col(Types.FLOAT)).value).toBe(Infinity)
+    expect(readBinaryValue(Buffer.alloc(4), 0, col(Types.FLOAT)).value).toBe(0)
+    expect(readBinaryValue(Buffer.from([0]), 0, col(Types.DATETIME)).value).toBeNull()
+  })
+
+  it('formats binary datetimes as strings and applies timezone', () => {
+    const dt = Buffer.alloc(12)
+    dt[0] = 11
+    dt.writeUInt16LE(2024, 1)
+    dt[3] = 1
+    dt[4] = 2
+    dt[5] = 3
+    dt[6] = 4
+    dt[7] = 5
+    dt.writeUInt32LE(123456, 8)
+    const payload = Buffer.concat([Buffer.from([0x00, 0x00]), dt])
+    const cols = [createColumn('ts', Types.DATETIME)]
+    expect(decodeBinaryRow(payload, cols, {}, { dateStrings: true }).ts).toBe(
+      '2024-01-02 03:04:05.123456'
+    )
+    const zoned = decodeBinaryRow(payload, cols, {}, { timezone: '+01:00' }).ts as Date
+    expect(zoned.toISOString()).toBe('2024-01-02T02:04:05.123Z')
+
+    const dateOnly = Buffer.from([4, 0xE8, 0x07, 1, 2])
+    const datePayload = Buffer.concat([Buffer.from([0x00, 0x00]), dateOnly])
+    expect(
+      decodeBinaryRow(datePayload, [createColumn('d', Types.DATE)], {}, {
+        dateStrings: true
+      }).d
+    ).toBe('2024-01-02')
+  })
+
+  it('covers compiled bigint/dateStrings readers and text date timezone', () => {
+    const big = compileRowDecoder([createColumn('b', Types.LONGLONG)], {}, {
+      bigintMode: 'bigint'
+    })
+    expect(decodeCompiledRow(encodeTextValue('42'), big).b).toBe(42n)
+    const dates = compileRowDecoder([createColumn('d', Types.DATETIME)], {}, {
+      dateStrings: true
+    })
+    expect(decodeCompiledRow(encodeTextValue('2024-01-01 01:02:03'), dates).d).toBe(
+      '2024-01-01 01:02:03'
+    )
+    const zoned = decodeTextRow(encodeTextValue('2024-01-01'), [
+      createColumn('d', Types.DATE)
+    ], {}, undefined, { timezone: '+02:00' }).d as Date
+    expect(zoned.toISOString()).toBe('2023-12-31T22:00:00.000Z')
+  })
+
+  it('returns a single zero byte for empty caching_sha2 passwords', () => {
+    expect(encryptCachingSha2Password('', Buffer.alloc(20), 'unused')).toEqual(
+      Buffer.from([0])
+    )
+  })
+})
+
+describe('more decoder branches', () => {
+  it('decodes unsigned bigint, compiled double/time and array binary rows', () => {
+    const unsigned = { ...createColumn('u', Types.LONGLONG), flags: FieldFlags.UNSIGNED }
+    const buf = Buffer.alloc(8)
+    buf.writeBigUInt64LE(18446744073709551615n)
+    expect(readBinaryValue(buf, 0, unsigned).value).toBe(18446744073709551615n)
+
+    const dbl = Buffer.alloc(8)
+    dbl.writeDoubleLE(2.5)
+    const dblPayload = Buffer.concat([Buffer.from([0x00, 0x00]), dbl])
+    expect(decodeBinaryRow(dblPayload, [createColumn('d', Types.DOUBLE)]).d).toBe(2.5)
+
+    const time = Buffer.alloc(13)
+    time[0] = 12
+    time[6] = 1
+    time[7] = 2
+    time[8] = 3
+    const timePayload = Buffer.concat([Buffer.from([0x00, 0x00]), time])
+    expect(decodeBinaryRow(timePayload, [createColumn('t', Types.TIME)]).t).toBe(
+      '01:02:03'
+    )
+
+    const textPayload = Buffer.concat([Buffer.from([0x00, 0x00]), encodeTextValue('hi')])
+    const arrRow = decodeBinaryRow(
+      textPayload,
+      [createColumn('s', Types.VAR_STRING)],
+      {},
+      { rowsAsArray: true }
+    )
+    expect([...(arrRow as unknown as unknown[])]).toEqual(['hi'])
+  })
+
+  it('reads big length-encoded ids in shorter encodings', () => {
+    expect(
+      decodeOK(Buffer.from([0x00, 0x01, 0xfc, 0x34, 0x12, 0x02, 0x00, 0x00, 0x00]))
+        .lastInsertId
+    ).toBe(0x1234)
+    expect(
+      decodeOK(
+        Buffer.from([0x00, 0x01, 0xfd, 0x34, 0x12, 0x00, 0x02, 0x00, 0x00, 0x00])
+      ).lastInsertId
+    ).toBe(0x1234)
+  })
+
+  it('rejects unsupported timezones', () => {
+    expect(() =>
+      decodeTextRow(encodeTextValue('2024-01-01'), [createColumn('d', Types.DATE)], {}, undefined, {
+        timezone: 'Nowhere'
+      })).toThrow('Unsupported timezone')
+  })
+
+  it('covers remaining binary/text decoder branches', () => {
+    // readBinaryValue: NULL, TINY unsigned, SHORT unsigned, LONG unsigned, LONGLONG signed, DATE/DATETIME/TIMESTAMP, TIME, binary
+    expect(readBinaryValue(Buffer.alloc(0), 0, createColumn('n', Types.NULL)).value).toBeNull()
+    expect(
+      readBinaryValue(
+        Buffer.from([200]),
+        0,
+        { ...createColumn('t', Types.TINY), flags: FieldFlags.UNSIGNED }
+      ).value
+    ).toBe(200)
+    expect(
+      readBinaryValue(
+        Buffer.from([0x01, 0x02]),
+        0,
+        { ...createColumn('s', Types.SHORT), flags: FieldFlags.UNSIGNED }
+      ).value
+    ).toBe(0x0201)
+    expect(
+      readBinaryValue(
+        Buffer.from([0x01, 0x00, 0x00, 0x00]),
+        0,
+        { ...createColumn('l', Types.LONG), flags: FieldFlags.UNSIGNED }
+      ).value
+    ).toBe(1)
+    const dt11 = Buffer.from([11, 0xe8, 0x07, 1, 2, 3, 4, 5, 0x3f, 0x42, 0x0f, 0x00])
+    expect(
+      readBinaryValue(dt11, 0, createColumn('dt', Types.DATETIME), {}, {
+        dateStrings: true
+      }).value
+    ).toBe('2024-01-02 03:04:05.999999')
+    const dt4 = Buffer.from([4, 0xe8, 0x07, 1, 2])
+    expect(
+      readBinaryValue(dt4, 0, createColumn('d', Types.DATE), {}, {
+        dateStrings: true
+      }).value
+    ).toBe('2024-01-02')
+    const dt7 = Buffer.from([7, 0xe8, 0x07, 1, 2, 3, 4, 5])
+    expect(
+      readBinaryValue(dt7, 0, createColumn('dt', Types.DATETIME), {}, {
+        timezone: '+02:00'
+      }).value
+    ).toBeInstanceOf(Date)
+    expect(
+      readBinaryValue(Buffer.from([0]), 0, createColumn('t', Types.TIME)).value
+    ).toBe('00:00:00')
+    expect(
+      readBinaryValue(
+        Buffer.concat([Buffer.from([4]), Buffer.from([0xff, 0x00, 0xfe, 0x80])]),
+        0,
+        createColumn('b', Types.BLOB)
+      ).value
+    ).toEqual(Buffer.from([0xff, 0x00, 0xfe, 0x80]))
+    expect(
+      decodeBinaryRow(
+        Buffer.concat([Buffer.from([0x00, 0x00]), Buffer.from([0x01, 0x02])]),
+        [{ ...createColumn('s', Types.SHORT), flags: FieldFlags.UNSIGNED }]
+      ).s
+    ).toBe(0x0201)
+    expect(
+      decodeBinaryRow(
+        Buffer.concat([Buffer.from([0x00, 0x00]), Buffer.from([0x01, 0x00, 0x00, 0x00])]),
+        [{ ...createColumn('l', Types.LONG), flags: FieldFlags.UNSIGNED }]
+      ).l
+    ).toBe(1)
+    expect(
+      decodeTextRow(
+        encodeTextValue('2024-01-02 03:04:05'),
+        [createColumn('dt', Types.DATETIME)],
+        {},
+        undefined,
+        { timezone: '-03:00' }
+      ).dt
+    ).toBeInstanceOf(Date)
+    expect(
+      decodeTextRow(
+        encodeTextValue('2024-01-02 03:04:05'),
+        [createColumn('dt', Types.DATETIME)],
+        {},
+        undefined,
+        { timezone: 'Z' }
+      ).dt
+    ).toBeInstanceOf(Date)
+    expect(
+      decodeTextRow(
+        encodeTextValue('2024-01-02 03:04:05'),
+        [createColumn('dt', Types.DATETIME)],
+        {},
+        undefined,
+        { timezone: 'local' }
+      ).dt
+    ).toBeInstanceOf(Date)
   })
 })
 

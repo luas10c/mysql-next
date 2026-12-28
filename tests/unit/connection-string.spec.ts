@@ -58,6 +58,19 @@ describe('connection-string utils', () => {
       parseConnectionString('mysql://localhost/db?rejectUnauthorized=false')
         .ssl
     ).toEqual({ rejectUnauthorized: false })
+    expect(
+      parseConnectionString('mysql://localhost/db?ssl-mode=VERIFY_CA').ssl
+    ).toEqual({ rejectUnauthorized: true })
+    expect(() =>
+      parseConnectionString('mysql://user:%E0%A4%A@localhost/db')).toThrow('Invalid connection string')
+    expect(
+      parseConnectionString('mysql://localhost/db?drainTimeout=250').drainTimeout
+    ).toBe(250)
+    expect(
+      parseConnectionString(
+        'mysql://localhost/db?ssl-mode=VERIFY_CA&rejectUnauthorized=false'
+      ).ssl
+    ).toEqual({ rejectUnauthorized: false })
   })
 
   it('does not leak the password in invalid URL errors (S3)', () => {

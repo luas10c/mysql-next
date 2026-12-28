@@ -235,7 +235,6 @@ export class Connection extends EventEmitter {
     return upgradeSocketToTls(options.socket, options as Parameters<typeof upgradeSocketToTls>[1])
   }
 
-  /* istanbul ignore next */
   connect(): Promise<this> {
     return new Promise((resolve, reject) => {
       if (this._connected || this._current) {
@@ -330,7 +329,6 @@ export class Connection extends EventEmitter {
     return flags
   }
 
-  /* istanbul ignore next */
   private _handlePacket(packet: Packet): void {
     if (!this._current) return
 
@@ -350,7 +348,6 @@ export class Connection extends EventEmitter {
     }
   }
 
-  /* istanbul ignore next */
   private _handleHandshakePacket(packet: Packet): void {
     const { payload } = packet
     this._sequenceId = packet.sequenceId + 1
@@ -400,11 +397,7 @@ export class Connection extends EventEmitter {
     if (capabilities & Capabilities.CLIENT_PLUGIN_AUTH) {
       const pluginEnd = payload.indexOf(0, offset)
       if (pluginEnd === -1) throw new Error('Malformed handshake packet')
-      authPlugin = payload.toString(
-        'ascii',
-        offset,
-        pluginEnd === -1 ? undefined : pluginEnd
-      )
+      authPlugin = payload.toString('ascii', offset, pluginEnd)
     }
 
     this._handshakeInfo = {
@@ -418,7 +411,6 @@ export class Connection extends EventEmitter {
     void this._beginAuthentication(scramble, authPlugin, capabilities)
   }
 
-  /* istanbul ignore next */
   private async _beginAuthentication(
     scramble: Buffer,
     authPlugin: string,
@@ -449,7 +441,6 @@ export class Connection extends EventEmitter {
     }
   }
 
-  /* istanbul ignore next */
   private async _resolvePassword(): Promise<string> {
     const password = this.options.password
 
@@ -461,7 +452,6 @@ export class Connection extends EventEmitter {
     return password == null ? '' : String(password)
   }
 
-  /* istanbul ignore next */
   private _startTlsHandshake(scramble: Buffer, authPlugin: string): void {
     this._sendSslRequest()
     const nextSequenceId = this._sequenceId
@@ -490,7 +480,6 @@ export class Connection extends EventEmitter {
     )
   }
 
-  /* istanbul ignore next */
   private _upgradeToTls(): Promise<void> {
     return new Promise((resolve, reject) => {
       const socket = this._socket
@@ -524,7 +513,6 @@ export class Connection extends EventEmitter {
     })
   }
 
-  /* istanbul ignore next */
   private _sendHandshakeResponse(scramble: Buffer, authPlugin: string): void {
     this._assertSupportedAuthPlugin(authPlugin)
     const user = this.options.user ?? 'root'
@@ -567,7 +555,6 @@ export class Connection extends EventEmitter {
     }
   }
 
-  /* istanbul ignore next */
   private _handleAuthResponse(packet: Packet): void {
     const { payload } = packet
     this._sequenceId = packet.sequenceId + 1
@@ -628,7 +615,6 @@ export class Connection extends EventEmitter {
     }
   }
 
-  /* istanbul ignore next */
   private _handleAuthSwitchRequest(packet: Packet): void {
     const { payload } = packet
     let offset = 1 // skip 0xfe
@@ -662,7 +648,6 @@ export class Connection extends EventEmitter {
     this._handleAuthResponse(packet)
   }
 
-  /* istanbul ignore next */
   private _handleCachingSha2RsaKey(packet: Packet): void {
     const { payload } = packet
     this._sequenceId = packet.sequenceId + 1
@@ -741,7 +726,6 @@ export class Connection extends EventEmitter {
     next.start!()
   }
 
-  /* istanbul ignore next */
   query(
     sql: string,
     values: SqlPrimitive[] = [],
@@ -985,7 +969,6 @@ export class Connection extends EventEmitter {
     this._executeTextQuery(text, resolve, reject)
   }
 
-  /* istanbul ignore next */
   private async _executePrepared(
     sql: string,
     values: SqlPrimitive[],
@@ -1008,7 +991,6 @@ export class Connection extends EventEmitter {
     }
   }
 
-  /* istanbul ignore next */
   private async _getPreparedStatement(
     sql: string
   ): Promise<PreparedStatementEntry> {
@@ -1029,7 +1011,6 @@ export class Connection extends EventEmitter {
     return prepared
   }
 
-  /* istanbul ignore next */
   private _prepareStatement(
     sql: string,
     cached: boolean
@@ -1132,7 +1113,6 @@ export class Connection extends EventEmitter {
     this._readQueryResult(sql, resolve, reject, true, stmt, onRow)
   }
 
-  /* istanbul ignore next */
   private _readQueryResult(
     sql: string,
     resolve: ResolveQuery,
@@ -1378,7 +1358,6 @@ export class Connection extends EventEmitter {
     return true
   }
 
-  /* istanbul ignore next */
   ping(): Promise<void> {
     return new Promise((resolve, reject) => {
       const start = () => {
@@ -1396,7 +1375,6 @@ export class Connection extends EventEmitter {
     })
   }
 
-  /* istanbul ignore next */
   reset(): Promise<void> {
     return new Promise((resolve, reject) => {
       const start = () => {

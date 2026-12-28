@@ -28,8 +28,7 @@ describe('transaction helpers', () => {
 
     await expect(
       withTransaction(connection as unknown as Connection, async () =>
-        connection.query('FAIL')
-      )
+        connection.query('FAIL'))
     ).rejects.toThrow('boom')
     expect(connection.query).toHaveBeenNthCalledWith(1, 'START TRANSACTION')
     expect(connection.query).toHaveBeenLastCalledWith('ROLLBACK')
@@ -90,8 +89,7 @@ describe('transaction helpers', () => {
     })
     await expect(
       withSavepoint(connection as unknown as Connection, 'step1', async () =>
-        Promise.reject(new Error('boom'))
-      )
+        Promise.reject(new Error('boom')))
     ).rejects.toThrow('boom')
 
     await expect(
@@ -101,5 +99,51 @@ describe('transaction helpers', () => {
         async () => 'x'
       )
     ).rejects.toThrow('Unsafe savepoint name: bad-name')
+  })
+
+  it('destroys the connection when rollback or commit fails (S6)', async () => {
+    const destroy = jest.fn()
+    const failing = {
+      query: jest.fn(async (sql: string) => {
+        if (sql === 'ROLLBACK') throw new Error('rollback failed')
+        if (sql === 'FAIL') throw new Error('boom')
+        return undefined
+      }),
+      destroy
+    }
+    await expect(
+      withTransaction(
+        failing as unknown as Connection,
+        async () => failing.query('FAIL')
+      )
+    ).rejects.toThrow('boom')
+    expect(destroy).toHaveBeenCalledTimes(1)
+
+    const release = jest.fn()
+    const startFails = {
+      query: jest.fn(async () => {
+        throw new Error('cannot start')
+      }),
+      destroy: jest.fn()
+    }
+    await expect(
+      openTransaction(startFails as unknown as Connection, release)
+    ).rejects.toThrow('cannot start')
+    expect(release).toHaveBeenCalledTimes(1)
+
+    destroy.mockClear()
+    const commitFails = {
+      query: jest.fn(async (sql: string) => {
+        if (sql === 'COMMIT') throw new Error('commit failed')
+        return undefined
+      }),
+      destroy
+    }
+    const tx = await openTransaction(
+      commitFails as unknown as Connection,
+      release
+    )
+    await expect(tx.commit()).rejects.toThrow('commit failed')
+    expect(destroy).toHaveBeenCalledTimes(1)
   })
 })

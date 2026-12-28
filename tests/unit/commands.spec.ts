@@ -128,5 +128,7 @@ describe('Commands module', () => {
     expect(inferCommand('/* comment */ SELECT 1')).toBe('SELECT')
     expect(inferCommand('-- note\nUPDATE t SET a = 1')).toBe('UPDATE')
     expect(inferCommand('# note\nDELETE FROM t')).toBe('DELETE')
+    expect(inferCommand('/* unterminated')).toBe('UNKNOWN')
+    expect(inferCommand('-- only a comment')).toBe('UNKNOWN')
   })
 })

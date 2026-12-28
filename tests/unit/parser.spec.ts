@@ -31,6 +31,31 @@ describe('PacketParser', () => {
     expect(onPacket).toHaveBeenCalledTimes(1)
   })
 
+  it('ignores empty chunks and handles headers split across chunks', () => {
+    const parser = new PacketParser()
+    const onPacket = jest.fn()
+    parser.on('packet', onPacket)
+    parser.push(Buffer.alloc(0))
+    const packet = buildPacket(Buffer.from('hi'), 3)
+    parser.push(packet.subarray(0, 2))
+    parser.push(packet.subarray(2, 4))
+    expect(onPacket).not.toHaveBeenCalled()
+    parser.push(packet.subarray(4))
+    expect(onPacket).toHaveBeenCalledTimes(1)
+  })
+
+  it('buffers a trailing partial packet after a complete one', () => {
+    const parser = new PacketParser()
+    const onPacket = jest.fn()
+    parser.on('packet', onPacket)
+    const first = buildPacket(Buffer.from('a'), 0)
+    const second = buildPacket(Buffer.from('bc'), 1)
+    parser.push(Buffer.concat([first, second.subarray(0, 3)]))
+    expect(onPacket).toHaveBeenCalledTimes(1)
+    parser.push(second.subarray(3))
+    expect(onPacket).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps buffering when only the packet header is available', () => {
     const parser = new PacketParser()
     const onPacket = jest.fn()

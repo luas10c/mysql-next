@@ -555,4 +555,96 @@ describe('Pool release lifecycle', () => {
     closeHandler?.()
     expect(drainCloseListener).toHaveBeenCalled()
   })
+
+  it('forwards query events only while the pool has listeners', () => {
+    jest.restoreAllMocks()
+    const pool = new Pool({})
+    const conn = new Connection({})
+    pool._active.add(conn)
+    const listener = jest.fn()
+    pool.on('query', listener)
+    expect(conn.listenerCount('query')).toBe(1)
+    pool.off('query', listener)
+    expect(conn.listenerCount('query')).toBe(0)
+  })
+
+  it('replaces a dead connection instead of handing it to a waiter (B2)', async () => {
+    const pool = new Pool({ max: 1 })
+    const internals = asPoolWithInternals(pool) as unknown as PoolInternals & {
+      _handOff(conn: Connection): void
+    }
+    const fresh = asTestConnection(createFakeConnection())
+    internals._createConnection = jest.fn(async () => fresh)
+    const dead = asTestConnection(createFakeConnection())
+    ;(dead.socket as unknown as { destroyed: boolean }).destroyed = true
+    const resolve = jest.fn()
+    internals._waiting.push({
+      resolve,
+      reject: jest.fn(),
+      timeout: setTimeout(() => {}, 10_000)
+    })
+    internals._handOff(dead)
+    await new Promise((r) => setTimeout(r, 5))
+    expect(dead.destroy).toHaveBeenCalled()
+    expect(resolve).toHaveBeenCalledWith(fresh)
+  })
+
+  it('streams rows through queryStream and releases the connection', async () => {
+    const pool = new Pool({})
+    const fake = asTestConnection(createFakeConnection())
+    async function* stream() {
+      yield { n: 1 }
+      yield { n: 2 }
+    }
+    ;(fake as unknown as { queryStream: unknown }).queryStream = stream
+    jest.spyOn(pool, 'acquire').mockResolvedValue(fake)
+    const release = jest.spyOn(pool, 'release').mockImplementation(() => {})
+    const collected: unknown[] = []
+    for await (const row of pool.queryStream('SELECT n FROM t')) {
+      collected.push(row)
+    }
+    expect(collected).toEqual([{ n: 1 }, { n: 2 }])
+    expect(release).toHaveBeenCalledWith(fake)
+  })
+
+  it('rejects waiters if the pool closes while replacing a dead connection', async () => {
+    const pool = new Pool({ max: 1 })
+    const internals = asPoolWithInternals(pool) as unknown as PoolInternals & {
+      _handOff(conn: Connection): void
+      _closed: boolean
+    }
+    const fresh = asTestConnection(createFakeConnection())
+    let resolveCreate!: (conn: Connection) => void
+    internals._createConnection = jest.fn(
+      () => new Promise<Connection>((r) => { resolveCreate = r })
+    )
+    const dead = asTestConnection(createFakeConnection())
+    ;(dead.socket as unknown as { destroyed: boolean }).destroyed = true
+    const reject = jest.fn()
+    internals._waiting.push({
+      resolve: jest.fn(),
+      reject,
+      timeout: setTimeout(() => {}, 10_000)
+    })
+    internals._handOff(dead)
+    internals._closed = true
+    resolveCreate(fresh)
+    await new Promise((r) => setTimeout(r, 5))
+    expect(reject).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Pool is closing' })
+    )
+  })
+
+  it('destroys an unusable connection on release and emits drain', () => {
+    const pool = new Pool({ max: 1 })
+    const internals = asPoolWithInternals(pool)
+    const dead = asTestConnection(createFakeConnection())
+    ;(dead.socket as unknown as { destroyed: boolean }).destroyed = true
+    internals._active.add(dead)
+    const drain = jest.fn()
+    pool.on('drain', drain)
+    pool.release(dead)
+    expect(dead.destroy).toHaveBeenCalled()
+    expect(drain).toHaveBeenCalled()
+  })
 })
