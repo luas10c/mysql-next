@@ -143,6 +143,7 @@ export class Connection extends EventEmitter {
   private _current: PendingOp | null = null
   private _connected = false
   private _closed = false
+  private _connectStarted = false
   private _secure = false
   private _sequenceId = 0
   private _handshakeInfo: HandshakeInfo | null = null
@@ -182,6 +183,10 @@ export class Connection extends EventEmitter {
     return this._secure
   }
 
+  get isClosed(): boolean {
+    return this._closed
+  }
+
   protected _createSocket(options: {
     host?: string
     port?: number
@@ -206,6 +211,7 @@ export class Connection extends EventEmitter {
         return
       }
 
+      this._connectStarted = true
       const { host = '127.0.0.1', port = 3306, socketPath } = this.options
       const socket = this._createSocket({ host, port, socketPath })
       this._attachSocket(socket)
@@ -311,7 +317,7 @@ export class Connection extends EventEmitter {
     this._sequenceId = packet.sequenceId + 1
 
     if (payload[0] === 0xff) {
-      this._current!.reject!(decodeERR(payload))
+      this._failHandshake(decodeERR(payload))
       return
     }
 
@@ -385,10 +391,9 @@ export class Connection extends EventEmitter {
 
       if (this.options.ssl) {
         if (!(capabilities & Capabilities.CLIENT_SSL)) {
-          this._current!.reject!(
+          this._failHandshake(
             new Error('SSL requested but server does not support TLS')
           )
-          this._current = null
           return
         }
 
@@ -399,10 +404,9 @@ export class Connection extends EventEmitter {
       this._sendHandshakeResponse(scramble, authPlugin)
     }
     catch (err) {
-      this._current?.reject?.(
+      this._failHandshake(
         err instanceof Error ? err : new Error(String(err))
       )
-      this._current = null
     }
   }
 
@@ -429,9 +433,9 @@ export class Connection extends EventEmitter {
         this._sendHandshakeResponse(scramble, authPlugin)
       })
       .catch((err: unknown) => {
-        const error = err instanceof Error ? err : new Error(String(err))
-        this._current?.reject?.(error)
-        this._current = null
+        this._failHandshake(
+          err instanceof Error ? err : new Error(String(err))
+        )
       })
   }
 
@@ -541,8 +545,7 @@ export class Connection extends EventEmitter {
     }
 
     if (payload[0] === 0xff) {
-      this._current!.reject!(decodeERR(payload))
-      this._current = null
+      this._failHandshake(decodeERR(payload))
       return
     }
 
@@ -561,10 +564,9 @@ export class Connection extends EventEmitter {
       }
       else if (payload[1] === 0x04) {
         if (!this._secure) {
-          this._current!.reject!(
+          this._failHandshake(
             new Error('caching_sha2_password full authentication requires TLS')
           )
-          this._current = null
           return
         }
 
@@ -714,26 +716,11 @@ export class Connection extends EventEmitter {
 
       // A destroyed/never-connected connection has no socket to emit 'close',
       // so queued ops would hang forever — fail fast instead.
-      if (this._closed) {
-        timedReject(new Error('Connection is closed'))
-        return
-      }
-
-      if (!this._connected || this._current) {
-        this._queue.push({
-          start,
-          resolve: timedResolve as (v: unknown) => void,
-          reject: timedReject
-        })
-      }
-      else {
-        this._current = {
-          start,
-          resolve: timedResolve as (v: unknown) => void,
-          reject: timedReject
-        }
-        start()
-      }
+      this._enqueueOrStart(
+        start,
+        timedResolve as (v: unknown) => void,
+        timedReject
+      )
     })
   }
 
@@ -1053,9 +1040,52 @@ export class Connection extends EventEmitter {
     this._invalidatePreparedStatements()
     this._rejectPending(err)
 
+    // Destroy the socket so the pool can never hand this connection out
+    // again; the 'close' handler then removes it from pool bookkeeping.
+    const socket = this._socket
+    if (socket && !socket.destroyed) {
+      socket.destroy()
+    }
+
     if (this.listenerCount('error') > 0) {
       this.emit('error', err)
     }
+  }
+
+  private _failHandshake(err: Error): void {
+    const reject = this._current?.reject
+    this._current = null
+    this._clearConnectTimeout()
+    this._closed = true
+    this._connected = false
+    reject?.(err)
+    const socket = this._socket
+    if (socket && !socket.destroyed) {
+      socket.destroy()
+    }
+  }
+
+  private _enqueueOrStart(
+    start: () => void,
+    resolve: (v: unknown) => void,
+    reject: RejectQuery
+  ): boolean {
+    if (this._closed) {
+      reject(new Error('Connection is closed'))
+      return false
+    }
+    if (!this._connected && !this._current && !this._connectStarted) {
+      reject(new Error('Connection is not connected: call connect() first'))
+      return false
+    }
+    if (!this._connected || this._current) {
+      this._queue.push({ start, resolve, reject })
+    }
+    else {
+      this._current = { start, resolve, reject }
+      start()
+    }
+    return true
   }
 
   /* istanbul ignore next */
@@ -1072,26 +1102,7 @@ export class Connection extends EventEmitter {
         }
       }
 
-      if (this._closed) {
-        reject(new Error('Connection is closed'))
-        return
-      }
-
-      if (!this._connected || this._current) {
-        this._queue.push({
-          start,
-          resolve: resolve as (v: unknown) => void,
-          reject
-        })
-      }
-      else {
-        this._current = {
-          start,
-          resolve: resolve as (v: unknown) => void,
-          reject
-        }
-        start()
-      }
+      this._enqueueOrStart(start, resolve as (v: unknown) => void, reject)
     })
   }
 
@@ -1115,26 +1126,7 @@ export class Connection extends EventEmitter {
         }
       }
 
-      if (this._closed) {
-        reject(new Error('Connection is closed'))
-        return
-      }
-
-      if (!this._connected || this._current) {
-        this._queue.push({
-          start,
-          resolve: resolve as (v: unknown) => void,
-          reject
-        })
-      }
-      else {
-        this._current = {
-          start,
-          resolve: resolve as (v: unknown) => void,
-          reject
-        }
-        start()
-      }
+      this._enqueueOrStart(start, resolve as (v: unknown) => void, reject)
     })
   }
 
@@ -1156,6 +1148,9 @@ export class Connection extends EventEmitter {
 
   destroy(): void {
     this._clearConnectTimeout()
+    this._closed = true
+    this._connected = false
+    this._rejectPending(new Error('Connection is closed'))
     this._invalidatePreparedStatements()
     if (this._packetListener) {
       this._parser.setOnPacket(undefined)

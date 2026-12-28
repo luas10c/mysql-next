@@ -94,6 +94,7 @@ type ConnTestDouble = Omit<
   _secure: boolean
   _connected: boolean
   _closed: boolean
+  _connectStarted: boolean
 
   _handleError(err: Error): void
 
@@ -377,11 +378,13 @@ describe('Connection runtime helpers', () => {
     expect(connection._handleCachingSha2Extra).toHaveBeenCalled()
 
     const errConn = new Connection({}) as unknown as ConnTestDouble
-    errConn._current = { reject: jest.fn() }
+    const errReject = jest.fn()
+    errConn._current = { reject: errReject }
     errConn._handleHandshakePacket(
       packet(0, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
-    expect(errConn._current.reject).toHaveBeenCalled()
+    expect(errReject).toHaveBeenCalled()
+    expect(errConn._current).toBeNull()
 
     const hsConn = new Connection({}) as unknown as ConnTestDouble
     hsConn._current = { reject: jest.fn() }
@@ -644,6 +647,7 @@ describe('Connection runtime helpers', () => {
 
     const queued = new Connection({}) as unknown as ConnTestDouble
     queued._connected = false
+    queued._connectStarted = true
     queued._executeTextQuery = jest.fn()
     queued.query('SELECT 1')
     expect(queued._queue.length).toBe(1)
@@ -985,8 +989,8 @@ describe('Connection runtime helpers', () => {
 
     const pingQueueConn = new Connection({}) as unknown as ConnTestDouble
     pingQueueConn._connected = false
-    pingQueueConn.ping()
-    expect(pingQueueConn._queue.length).toBe(1)
+    await expect(pingQueueConn.ping()).rejects.toThrow('not connected')
+    expect(pingQueueConn._queue.length).toBe(0)
 
     const pingErrConn = new Connection({}) as unknown as ConnTestDouble
     pingErrConn._connected = true
@@ -1015,6 +1019,7 @@ describe('Connection runtime helpers', () => {
 
     const resetQueueConn = new Connection({}) as unknown as ConnTestDouble
     resetQueueConn._connected = false
+    resetQueueConn._connectStarted = true
     resetQueueConn.reset()
     expect(resetQueueConn._queue.length).toBe(1)
 
