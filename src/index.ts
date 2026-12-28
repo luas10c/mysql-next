@@ -63,7 +63,9 @@ export type {
   PoolOptions,
   PoolStats,
   SqlPrimitive,
-  ColumnInfo
+  ColumnInfo,
+  QueryOptions,
+  BigIntMode
 } from './types'
 
 export interface TxSql extends BoundSql, TxHandle {}

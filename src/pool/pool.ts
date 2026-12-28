@@ -441,10 +441,27 @@ export class Pool extends EventEmitter {
     }
   }
 
-  async query(sql: string, values?: unknown[]): Promise<QueryResult> {
+  async query(
+    sql: string,
+    values?: unknown[],
+    options?: import('../types').QueryOptions
+  ): Promise<QueryResult> {
     const conn = await this.acquire()
     try {
-      return await conn.query(sql, values as SqlPrimitive[])
+      return await conn.query(sql, values as SqlPrimitive[], options)
+    }
+    finally {
+      this.release(conn)
+    }
+  }
+
+  async* queryStream(
+    sql: string,
+    values: SqlPrimitive[] = []
+  ): AsyncGenerator<Record<string, unknown>> {
+    const conn = await this.acquire()
+    try {
+      yield* conn.queryStream(sql, values)
     }
     finally {
       this.release(conn)

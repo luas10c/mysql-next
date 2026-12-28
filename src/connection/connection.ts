@@ -52,7 +52,8 @@ import type {
   CommandResult,
   ColumnInfo,
   SqlPrimitive,
-  QueryEvent
+  QueryEvent,
+  QueryOptions
 } from '../types'
 
 const CLIENT_FLAGS
@@ -221,6 +222,7 @@ export class Connection extends EventEmitter {
     host?: string
     port?: number
     socketPath?: string
+    keepAlive?: number | false
   }): AnySocket {
     return createNetSocket(options)
   }
@@ -242,8 +244,13 @@ export class Connection extends EventEmitter {
       }
 
       this._connectStarted = true
-      const { host = '127.0.0.1', port = 3306, socketPath } = this.options
-      const socket = this._createSocket({ host, port, socketPath })
+      const {
+        host = '127.0.0.1',
+        port = 3306,
+        socketPath,
+        keepAlive
+      } = this.options
+      const socket = this._createSocket({ host, port, socketPath, keepAlive })
       this._attachSocket(socket)
 
       this._packetListener = (pkt: Packet) => {
@@ -735,8 +742,18 @@ export class Connection extends EventEmitter {
   }
 
   /* istanbul ignore next */
-  query(sql: string, values: SqlPrimitive[] = []): Promise<QueryResult> {
+  query(
+    sql: string,
+    values: SqlPrimitive[] = [],
+    options: QueryOptions = {}
+  ): Promise<QueryResult> {
     return new Promise((resolve, reject) => {
+      if (options.signal?.aborted) {
+        const err = new Error('Query aborted')
+        err.name = 'AbortError'
+        reject(err)
+        return
+      }
       const startedAt = Date.now()
       const protocol: QueryEvent['protocol']
         = values.length > 0 ? 'prepared' : 'text'
@@ -770,14 +787,45 @@ export class Connection extends EventEmitter {
         } satisfies QueryEvent)
       }
 
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onAbort = () => {
+        const err = new Error('Query aborted')
+        err.name = 'AbortError'
+        timedReject(err)
+        this.destroy()
+      }
+      const cleanupTimer = () => {
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        options.signal?.removeEventListener('abort', onAbort)
+      }
       const timedResolve: ResolveQuery = (result) => {
+        if (settled) return
+        settled = true
+        cleanupTimer()
         emitQueryEvent({ rowCount: result.count })
         resolve(result)
       }
       const timedReject: RejectQuery = (err) => {
+        if (settled) return
+        settled = true
+        cleanupTimer()
         emitQueryEvent({ error: err })
         reject(err)
       }
+
+      const timeoutMs = options.timeout ?? this.options.queryTimeout
+      if (timeoutMs !== undefined && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedReject(new Error(`Query timeout after ${timeoutMs}ms`))
+          this.destroy()
+        }, timeoutMs)
+        timer.unref?.()
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true })
 
       const start = () => {
         this._sequenceId = 0
@@ -801,6 +849,93 @@ export class Connection extends EventEmitter {
         timedReject
       )
     })
+  }
+
+  /** Stream result rows one by one instead of buffering them all.
+   * Breaking out of the iteration destroys the connection, because the
+   * remaining result packets would desynchronize it. */
+  async* queryStream(
+    sql: string,
+    values: SqlPrimitive[] = []
+  ): AsyncGenerator<Record<string, unknown>> {
+    const buffered: Record<string, unknown>[] = []
+    let done = false
+    let failure: Error | undefined
+    let wake: (() => void) | null = null
+    const notify = () => {
+      const w = wake
+      wake = null
+      w?.()
+    }
+
+    const start = () => {
+      this._sequenceId = 0
+      if (values.length > 0) {
+        void this._executePrepared(
+          sql,
+          values,
+          () => {
+            done = true
+            notify()
+          },
+          (err) => {
+            failure = err
+            notify()
+          },
+          (row) => {
+            buffered.push(row)
+            notify()
+          }
+        )
+      }
+      else {
+        const payload = buildQueryPayload(sql)
+        this._sendPacket(payload)
+        this._readQueryResult(
+          sql,
+          () => {
+            done = true
+            notify()
+          },
+          (err) => {
+            failure = err
+            notify()
+          },
+          false,
+          null,
+          (row) => {
+            buffered.push(row)
+            notify()
+          }
+        )
+      }
+    }
+
+    this._enqueueOrStart(
+      start,
+      () => {},
+      (err) => {
+        failure = err
+        done = true
+        notify()
+      }
+    )
+
+    try {
+      for (;;) {
+        while (buffered.length > 0) {
+          yield buffered.shift()!
+        }
+        if (failure) throw failure
+        if (done) return
+        await new Promise<void>((resolve) => {
+          wake = resolve
+        })
+      }
+    }
+    finally {
+      if (!done && !failure) this.destroy()
+    }
   }
 
   private _executeTextQuery(
@@ -855,7 +990,8 @@ export class Connection extends EventEmitter {
     sql: string,
     values: SqlPrimitive[],
     resolve: ResolveQuery,
-    reject: RejectQuery
+    reject: RejectQuery,
+    onRow?: (row: Record<string, unknown>) => void
   ): Promise<void> {
     try {
       const stmt = await this._getPreparedStatement(sql)
@@ -864,7 +1000,7 @@ export class Connection extends EventEmitter {
           `Parameter count mismatch: statement expects ${stmt.params.length} parameters, got ${values.length}`
         )
       }
-      this._executeStmt(sql, stmt, values, resolve, reject)
+      this._executeStmt(sql, stmt, values, resolve, reject, onRow)
     }
     catch (err) {
       this._finishCurrent()
@@ -987,12 +1123,13 @@ export class Connection extends EventEmitter {
     stmt: PreparedStatementEntry,
     values: SqlPrimitive[],
     resolve: ResolveQuery,
-    reject: RejectQuery
+    reject: RejectQuery,
+    onRow?: (row: Record<string, unknown>) => void
   ): void {
     this._sequenceId = 0
     const payload = buildExecutePayload(stmt.id, values)
     this._sendPacket(payload)
-    this._readQueryResult(sql, resolve, reject, true, stmt)
+    this._readQueryResult(sql, resolve, reject, true, stmt, onRow)
   }
 
   /* istanbul ignore next */
@@ -1001,7 +1138,8 @@ export class Connection extends EventEmitter {
     resolve: ResolveQuery,
     reject: RejectQuery,
     binary: boolean,
-    stmt: PreparedStatementEntry | null = null
+    stmt: PreparedStatementEntry | null = null,
+    onRow?: (row: Record<string, unknown>) => void
   ): void {
     type ResultState = 'field_count' | 'columns' | 'rows'
     let state: ResultState = 'field_count'
@@ -1125,18 +1263,32 @@ export class Connection extends EventEmitter {
         if (decoder === undefined) {
           decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
         }
-        rows.push(
-          binary
-            ? decodeCompiledBinaryRow(
-                payload,
-                (binaryDecoder ??= compileBinaryRowDecoder(
-                  columns,
-                  this.options.types,
-                  this._decodeOptions
-                ))
-              )
-            : decodeCompiledRow(payload, decoder)
-        )
+        const row = binary
+          ? decodeCompiledBinaryRow(
+              payload,
+              (binaryDecoder ??= compileBinaryRowDecoder(
+                columns,
+                this.options.types,
+                this._decodeOptions
+              ))
+            )
+          : decodeCompiledRow(payload, decoder)
+        if (onRow) {
+          onRow(row)
+          return
+        }
+        rows.push(row)
+        if (
+          this.options.maxRows !== undefined
+          && rows.length > this.options.maxRows
+        ) {
+          this._finishCurrent()
+          const err = new Error(
+            `Query result exceeds maxRows (${this.options.maxRows})`
+          )
+          this.destroy()
+          reject(err)
+        }
       }
     }
 

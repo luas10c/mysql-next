@@ -11,17 +11,21 @@ export interface SocketOptions {
   host?: string
   port?: number
   socketPath?: string
+  keepAlive?: number | false
 }
 
 export function createNetSocket(options: SocketOptions): AnySocket {
-  if (options.socketPath) {
-    return createConnection(options.socketPath)
+  const socket = options.socketPath
+    ? createConnection(options.socketPath)
+    : createConnection({
+        host: options.host ?? '127.0.0.1',
+        port: options.port ?? 3306
+      })
+  if (options.keepAlive !== false) {
+    const delay = typeof options.keepAlive === 'number' ? options.keepAlive : 10_000
+    socket.setKeepAlive(true, delay)
   }
-
-  return createConnection({
-    host: options.host ?? '127.0.0.1',
-    port: options.port ?? 3306
-  })
+  return socket
 }
 
 export function createTlsSocket(

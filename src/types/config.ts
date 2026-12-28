@@ -82,6 +82,11 @@ export type SqlPrimitive =
   | Date
   | Buffer
 
+export interface QueryOptions {
+  signal?: AbortSignal
+  timeout?: number
+}
+
 export interface OkPacket {
   affectedRows: number
   /** number within the safe-integer range, bigint above it. */

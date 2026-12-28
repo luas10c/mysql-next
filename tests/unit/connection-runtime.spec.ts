@@ -1416,4 +1416,66 @@ describe('Connection runtime helpers', () => {
       'Parameter count mismatch'
     )
   })
+
+  it('rejects queries on timeout and abort (queryTimeout/AbortSignal)', async () => {
+    const conn = new Connection({ queryTimeout: 10 }) as unknown as ConnTestDouble
+    conn._connected = true
+    conn._sendPacket = jest.fn()
+    conn._readQueryResult = jest.fn()
+    await expect(conn.query('SELECT SLEEP(9)')).rejects.toThrow(
+      'Query timeout after 10ms'
+    )
+    expect(conn.isClosed).toBe(true)
+
+    const abortConn = new Connection({}) as unknown as ConnTestDouble
+    abortConn._connected = true
+    abortConn._sendPacket = jest.fn()
+    abortConn._readQueryResult = jest.fn()
+    const controller = new AbortController()
+    const pending = abortConn.query('SELECT 1', [], {
+      signal: controller.signal
+    })
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+
+    const already = new AbortController()
+    already.abort()
+    await expect(
+      abortConn.query('SELECT 1', [], { signal: already.signal })
+    ).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  it('rejects results exceeding maxRows and streams rows via queryStream', async () => {
+    const limited = new Connection({ maxRows: 1 }) as unknown as ConnTestDouble
+    limited._current = { handler: null }
+    limited._finishCurrent = jest.fn()
+    const reject = jest.fn()
+    const resolve = jest.fn()
+    limited._readQueryResult('SELECT 1', resolve, reject, false, null)
+    limited._current!.handler!(packet(0, [1]))
+    limited._current!.handler!(packet(1, columnDef(Types.LONG, 'n')))
+    limited._current!.handler!(packet(2, [1, 49]))
+    limited._current!.handler!(packet(3, [1, 50]))
+    expect(reject).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('maxRows') })
+    )
+    expect(resolve).not.toHaveBeenCalled()
+
+    const streaming = new Connection({}) as unknown as ConnTestDouble
+    streaming._connected = true
+    streaming._sendPacket = jest.fn()
+    const gen = streaming.queryStream('SELECT n FROM t')
+    const first = gen.next()
+    await Promise.resolve()
+    const handler = streaming._current!.handler!
+    handler(packet(0, [1]))
+    handler(packet(1, columnDef(Types.LONG, 'n')))
+    handler(packet(2, [1, 49]))
+    handler(packet(3, [1, 50]))
+    handler(packet(4, [0xfe, 0, 0, 2, 0, 0, 0]))
+    const rows: unknown[] = []
+    rows.push((await first).value)
+    for await (const row of gen) rows.push(row)
+    expect(rows).toEqual([{ n: 1 }, { n: 2 }])
+  })
 })
