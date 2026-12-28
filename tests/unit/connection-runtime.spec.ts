@@ -275,10 +275,10 @@ describe('Connection runtime helpers', () => {
     expect(syncConnection._getClientFlags() & 0x00000800).toBeTruthy()
     expect(
       syncConnection._getClientFlags() & Capabilities.CLIENT_MULTI_RESULTS
-    ).toBe(0)
+    ).toBeTruthy()
     expect(
       syncConnection._getClientFlags() & Capabilities.CLIENT_PS_MULTI_RESULTS
-    ).toBe(0)
+    ).toBeTruthy()
 
     const asyncConnection = new Connection({
       password: async () => 'token'
@@ -391,8 +391,7 @@ describe('Connection runtime helpers', () => {
     expect(hsConn._beginAuthentication).toHaveBeenCalled()
 
     expect(() =>
-      hsConn._handleHandshakePacket(packet(0, Buffer.from([0x0a, 0x31])))
-    ).toThrow('Malformed handshake packet')
+      hsConn._handleHandshakePacket(packet(0, Buffer.from([0x0a, 0x31])))).toThrow('Malformed handshake packet')
 
     const truncatedConn = new Connection({}) as unknown as ConnTestDouble
     truncatedConn._current = { reject: jest.fn() }
@@ -401,8 +400,7 @@ describe('Connection runtime helpers', () => {
     // Truncate the packet right before the auth-plugin-data part
     const truncated = validHandshake.subarray(0, validHandshake.length - 20)
     expect(() =>
-      truncatedConn._handleHandshakePacket(packet(0, truncated))
-    ).toThrow('Malformed handshake packet')
+      truncatedConn._handleHandshakePacket(packet(0, truncated))).toThrow('Malformed handshake packet')
   })
 
   it('connects through socket factories and upgrades to tls', async () => {
@@ -616,8 +614,7 @@ describe('Connection runtime helpers', () => {
           0,
           Buffer.concat([Buffer.from([0xfe]), Buffer.from('sha256_password\0')])
         )
-      )
-    ).toThrow('Unsupported MySQL auth plugin: sha256_password')
+      )).toThrow('Unsupported MySQL auth plugin: sha256_password')
   })
 
   it('queues and executes queries using text or prepared paths', async () => {
@@ -698,9 +695,9 @@ describe('Connection runtime helpers', () => {
     connection._current!.handler!(
       packet(2, [0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF): exact 7-byte wire shape.
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF) has a 0xfe header.
     connection._current!.handler!(
-      packet(3, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+      packet(3, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
 
     expect(resolve).toHaveBeenCalledTimes(1)
@@ -759,8 +756,7 @@ describe('Connection runtime helpers', () => {
         [new Date('invalid')],
         jest.fn(),
         jest.fn()
-      )
-    ).toThrow('Invalid Date cannot be used in SQL')
+      )).toThrow('Invalid Date cannot be used in SQL')
   })
 
   it('reuses and invalidates prepared statements', async () => {
@@ -843,8 +839,7 @@ describe('Connection runtime helpers', () => {
 
     const noErrorListenerConn = new Connection({}) as unknown as ConnTestDouble
     expect(() =>
-      noErrorListenerConn._handleError(new Error('boom'))
-    ).not.toThrow()
+      noErrorListenerConn._handleError(new Error('boom'))).not.toThrow()
 
     const finishConn = new Connection({}) as unknown as ConnTestDouble
     finishConn._drainQueue = jest.fn()
@@ -920,10 +915,10 @@ describe('Connection runtime helpers', () => {
     colOkConn._current!.handler!(packet(0, [1]))
     colOkConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
     colOkConn._current!.handler!(packet(2, [1, 49]))
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF):
-    // [0x00][affected_rows=0][insert_id=0][status=0x0002][warnings=0]
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF) has a 0xfe header:
+    // [0xfe][affected_rows=0][insert_id=0][status=0x0002][warnings=0]
     colOkConn._current!.handler!(
-      packet(3, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+      packet(3, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
     expect(colResolve).toHaveBeenCalled()
 
@@ -956,9 +951,9 @@ describe('Connection runtime helpers', () => {
     )
     colStateConn._current!.handler!(packet(0, [1]))
     colStateConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF), full 7-byte shape.
+    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF), 0xfe header shape.
     colStateConn._current!.handler!(
-      packet(2, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+      packet(2, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
     expect(colStateResolve).toHaveBeenCalled()
 
@@ -1272,8 +1267,7 @@ describe('Connection runtime helpers', () => {
         [Number.MAX_SAFE_INTEGER + 1],
         jest.fn(),
         jest.fn()
-      )
-    ).toThrow('Unsafe integers cannot be used in SQL')
+      )).toThrow('Unsafe integers cannot be used in SQL')
   })
 
   it('times out stalled connects and converts parser crashes into connection errors', async () => {
@@ -1327,5 +1321,26 @@ describe('Connection runtime helpers', () => {
     )
 
     jest.useRealTimers()
+  })
+
+  it('does not treat small binary rows starting with 00 00 00 as terminators (C1 regression)', () => {
+    const conn = new Connection({}) as unknown as ConnTestDouble
+    conn._current = { handler: null }
+    conn._finishCurrent = jest.fn()
+    const resolve = jest.fn()
+    conn._readQueryResult('SELECT user_id, likes FROM cnt', resolve, jest.fn(), true, null)
+    conn._current!.handler!(packet(0, [2]))
+    conn._current!.handler!(packet(1, columnDef(Types.LONG, 'user_id')))
+    conn._current!.handler!(packet(2, columnDef(Types.TINY, 'likes')))
+    // Binary row (10, 5): [hdr=0][null-bitmap=0][int32=10][tiny=5]
+    conn._current!.handler!(packet(3, [0, 0, 10, 0, 0, 0, 5]))
+    // Binary row (0, 0) -- 7 bytes starting 00 00 00; old code ended here.
+    conn._current!.handler!(packet(4, [0, 0, 0, 0, 0, 0, 0]))
+    conn._current!.handler!(packet(5, [0, 0, 11, 0, 0, 0, 7]))
+    expect(resolve).not.toHaveBeenCalled()
+    conn._current!.handler!(packet(6, [0xfe, 0, 0, 2, 0, 0, 0]))
+    expect(resolve).toHaveBeenCalledTimes(1)
+    const result = resolve.mock.calls[0][0] as { length: number }
+    expect(result.length).toBe(3)
   })
 })

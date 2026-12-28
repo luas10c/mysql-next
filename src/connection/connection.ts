@@ -13,7 +13,7 @@ import {
   type CompiledRowDecoder
 } from '../protocol/packets/text-row'
 import { decodeBinaryRow } from '../protocol/packets/binary-row'
-import { Capabilities, Commands } from '../utils/constants'
+import { Capabilities, Commands, ServerStatus } from '../utils/constants'
 import {
   createNetSocket,
   upgradeSocketToTls,
@@ -52,6 +52,8 @@ const CLIENT_FLAGS
     | Capabilities.CLIENT_TRANSACTIONS
     | Capabilities.CLIENT_PLUGIN_AUTH
     | Capabilities.CLIENT_LONG_FLAG
+    | Capabilities.CLIENT_MULTI_RESULTS
+    | Capabilities.CLIENT_PS_MULTI_RESULTS
     | Capabilities.CLIENT_DEPRECATE_EOF
 
 type ResolveQuery = (result: QueryResult) => void
@@ -65,11 +67,11 @@ interface HandshakeInfo {
   capabilities: number
 }
 
-type ConnectionState
-  = | 'handshake'
-    | 'auth_response'
-    | 'auth_switch'
-    | 'caching_sha2_extra'
+type ConnectionState =
+  | 'handshake'
+  | 'auth_response'
+  | 'auth_switch'
+  | 'caching_sha2_extra'
 
 interface PendingOp {
   state?: ConnectionState
@@ -793,11 +795,11 @@ export class Connection extends EventEmitter {
       this._sequenceId = 0
       this._sendPacket(preparePayload)
 
-      type PrepareState
-        = | 'prepare_response'
-          | 'param_defs'
-          | 'col_defs'
-          | 'done'
+      type PrepareState =
+        | 'prepare_response'
+        | 'param_defs'
+        | 'col_defs'
+        | 'done'
       let state: PrepareState = 'prepare_response'
       let stmtId = 0
       let numParams = 0
@@ -895,11 +897,37 @@ export class Connection extends EventEmitter {
   ): void {
     type ResultState = 'field_count' | 'columns' | 'rows'
     let state: ResultState = 'field_count'
-    const columns: ColumnInfo[] = []
+    let columns: ColumnInfo[] = []
     let decoder: CompiledRowDecoder | undefined
-    const rows: Record<string, unknown>[] = []
+    let rows: Record<string, unknown>[] = []
+    const results: QueryResult[] = []
 
     let fieldCount = 0
+
+    const resetResult = (): void => {
+      state = 'field_count'
+      columns = []
+      rows = []
+      decoder = undefined
+      fieldCount = 0
+    }
+
+    // Returns true when the query is fully done (resolve already called).
+    const finishResult = (result: QueryResult, statusFlags: number): boolean => {
+      results.push(result)
+      if (statusFlags & ServerStatus.SERVER_MORE_RESULTS_EXISTS) {
+        resetResult()
+        return false
+      }
+      this._finishCurrent()
+      if (stmt && !stmt.cached) this._closeStmt(stmt.id)
+      if (results.length > 1) {
+        ;(results[0] as QueryResult & { results?: QueryResult[] }).results
+          = [...results]
+      }
+      resolve(results[0])
+      return true
+    }
 
     const handler = (packet: Packet): void => {
       const { payload } = packet
@@ -908,14 +936,12 @@ export class Connection extends EventEmitter {
       if (state === 'field_count') {
         if (payload[0] === 0x00) {
           const ok = decodeOK(payload)
-          this._finishCurrent()
-          if (stmt && !stmt.cached) this._closeStmt(stmt.id)
           const result = {
             count: ok.affectedRows,
             command: inferCommand(sql),
             ...ok
           } as CommandResult
-          resolve(result)
+          finishResult(result, ok.statusFlags)
           return
         }
         if (payload[0] === 0xff) {
@@ -948,23 +974,29 @@ export class Connection extends EventEmitter {
       }
 
       if (state === 'rows') {
-        const isEof = payload[0] === 0xfe && payload.length < 9
-        // Binary result rows also start with 0x00 (row header), so an
-        // end-of-rows OK packet must match its exact wire shape:
-        // [0x00][affected_rows lenenc=0][insert_id lenenc=0][status:2][warnings:2]
-        // (CLIENT_DEPRECATE_EOF negotiated, no CLIENT_SESSION_TRACK).
-        // A length-only heuristic (<9) misclassifies small single-column rows.
-        const isOkTerminator
-          = payload[0] === 0x00
-            && payload.length === 7
-            && payload[1] === 0x00
-            && payload[2] === 0x00
+        // With CLIENT_DEPRECATE_EOF the terminator is an OK packet with a
+        // 0xfe header. A row whose first column is an empty/short value can
+        // also start with bytes like 00 00 00, so never treat 0x00-prefixed
+        // payloads as terminators; only 0xfe (< max packet size) ends rows.
+        const isTerminator
+          = payload[0] === 0xfe && payload.length < 0xffffff
 
-        if (isEof || isOkTerminator) {
-          this._finishCurrent()
-          if (stmt && !stmt.cached) this._closeStmt(stmt.id)
-          const result = buildQueryRows(rows, columns)
-          resolve(result)
+        if (isTerminator) {
+          // Parse status flags of the terminating OK packet, when present:
+          // [0xfe][affected lenenc][lastInsertId lenenc][status:2][warnings:2]
+          let statusFlags = 0
+          try {
+            let off = 1
+            off += readLengthEncodedInt(payload, off).bytesRead
+            off += readLengthEncodedInt(payload, off).bytesRead
+            if (off + 2 <= payload.length) {
+              statusFlags = payload.readUInt16LE(off)
+            }
+          }
+          catch {
+            statusFlags = 0
+          }
+          finishResult(buildQueryRows(rows, columns), statusFlags)
           return
         }
         if (payload[0] === 0xff) {
