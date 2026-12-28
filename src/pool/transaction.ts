@@ -9,6 +9,15 @@ function validateSavepointName(name: string): string {
   return `sp_${name}`
 }
 
+function destroyConnection(connection: Connection): void {
+  try {
+    connection.destroy?.()
+  }
+  catch {
+    // ignore: the connection is already unusable
+  }
+}
+
 export type FunctionWithArgs<T> = (connection: Connection) => Promise<T>
 export type FunctionWithoutArgs<T> = () => Promise<T>
 
@@ -27,7 +36,9 @@ export async function withTransaction<T>(
       await connection.query('ROLLBACK')
     }
     catch {
-      // ignore rollback failure
+      // The session state is unknown after a failed rollback; the
+      // connection must not return to the pool.
+      destroyConnection(connection)
     }
     throw err
   }
@@ -42,7 +53,13 @@ export async function openTransaction(
   connection: Connection,
   release: () => void
 ): Promise<TxHandle> {
-  await connection.query('START TRANSACTION')
+  try {
+    await connection.query('START TRANSACTION')
+  }
+  catch (err) {
+    release()
+    throw err
+  }
 
   let done = false
 
@@ -57,6 +74,10 @@ export async function openTransaction(
       try {
         await connection.query('COMMIT')
       }
+      catch (err) {
+        destroyConnection(connection)
+        throw err
+      }
       finally {
         release()
       }
@@ -68,7 +89,7 @@ export async function openTransaction(
         await connection.query('ROLLBACK')
       }
       catch {
-        // ignore rollback failure
+        destroyConnection(connection)
       }
       finally {
         release()
@@ -94,7 +115,7 @@ export async function withSavepoint<T>(
       await connection.query(`ROLLBACK TO SAVEPOINT ${sp}`)
     }
     catch {
-      // ignore rollback failure
+      destroyConnection(connection)
     }
     throw err
   }

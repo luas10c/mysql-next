@@ -107,7 +107,17 @@ function isTaggedTemplate(val: unknown): val is TemplateStringsArray {
   return Array.isArray(val) && Object.prototype.hasOwnProperty.call(val, 'raw')
 }
 
-function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
+interface BoundSqlState {
+  assertActive?: () => void
+  txDepth: number
+  savepointCounter: number
+}
+
+function createBoundSql(
+  conn: Connection,
+  helper: SqlHelper,
+  state: BoundSqlState = { txDepth: 0, savepointCounter: 0 }
+): BoundSql {
   function execute<TResult = SelectResult>(
     strings: TemplateStringsArray,
     ...interpolations: TemplateInterpolation[]
@@ -125,6 +135,12 @@ function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
     ...rest: unknown[]
   ): Promise<unknown> | SqlFragment {
     if (isTaggedTemplate(stringsOrObj)) {
+      try {
+        state.assertActive?.()
+      }
+      catch (err) {
+        return Promise.reject(err)
+      }
       const { text, values } = buildQuery(
         stringsOrObj,
         ...(rest as TemplateInterpolation[])
@@ -145,9 +161,35 @@ function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
     fragment: helper.fragment,
 
     begin<T>(fn: (tx: BoundSql) => Promise<T>): Promise<T> {
-      return withTransaction(conn, (c) =>
-        fn(createBoundSql(c as Connection, helper))
-      )
+      try {
+        state.assertActive?.()
+      }
+      catch (err) {
+        return Promise.reject(err)
+      }
+      if (state.txDepth > 0) {
+        // Nested begin: a second START TRANSACTION would silently commit
+        // the outer transaction, so use a savepoint instead.
+        const name = `nested_${state.txDepth}_${state.savepointCounter++}`
+        return withSavepoint(conn, name, async () => {
+          state.txDepth++
+          try {
+            return await fn(createBoundSql(conn, helper, state))
+          }
+          finally {
+            state.txDepth--
+          }
+        })
+      }
+      return withTransaction(conn, async (c) => {
+        state.txDepth = 1
+        try {
+          return await fn(createBoundSql(c as Connection, helper, state))
+        }
+        finally {
+          state.txDepth = 0
+        }
+      })
     },
 
     savepoint<T>(name: string, fn: () => Promise<T>): Promise<T> {
@@ -155,6 +197,12 @@ function createBoundSql(conn: Connection, helper: SqlHelper): BoundSql {
     },
 
     ping(): Promise<void> {
+      try {
+        state.assertActive?.()
+      }
+      catch (err) {
+        return Promise.reject(err)
+      }
       return conn.ping()
     }
   }) as BoundSql
@@ -214,31 +262,89 @@ function mysql(
 
     async begin<T>(fn?: (tx: BoundSql) => Promise<T>): Promise<T | TxSql> {
       if (fn) {
-        return pool.withConnection((conn: Connection) =>
-          withTransaction(conn, (c) =>
-            fn(createBoundSql(c as Connection, helper))
-          )
-        )
+        let finished = false
+        const state: BoundSqlState = {
+          txDepth: 0,
+          savepointCounter: 0,
+          assertActive: () => {
+            if (finished) {
+              throw new Error('Transaction already committed or rolled back')
+            }
+          }
+        }
+        try {
+          return await pool.withConnection(async (conn: Connection) => {
+            state.txDepth = 1
+            try {
+              return await withTransaction(conn, (c) =>
+                fn(createBoundSql(c as Connection, helper, state)))
+            }
+            finally {
+              state.txDepth = 0
+            }
+          })
+        }
+        finally {
+          finished = true
+        }
       }
-      return pool.acquire().then(async (conn: Connection) => {
-        const handle = await openTransaction(conn, () => pool.release(conn))
-        const bound = createBoundSql(conn, helper)
-        return Object.assign(bound, {
-          commit: () => handle.commit(),
-          rollback: () => handle.rollback()
-        }) as TxSql
-      })
+      const conn = await pool.acquire()
+      let finished = false
+      const state: BoundSqlState = {
+        txDepth: 1,
+        savepointCounter: 0,
+        assertActive: () => {
+          if (finished) {
+            throw new Error('Transaction already committed or rolled back')
+          }
+        }
+      }
+      const handle = await openTransaction(conn, () => pool.release(conn))
+      const bound = createBoundSql(conn, helper, state)
+      return Object.assign(bound, {
+        async commit(): Promise<void> {
+          try {
+            await handle.commit()
+          }
+          finally {
+            finished = true
+          }
+        },
+        async rollback(): Promise<void> {
+          try {
+            await handle.rollback()
+          }
+          finally {
+            finished = true
+          }
+        }
+      }) as TxSql
     },
 
     async reserve(): Promise<ReservedSql> {
       const conn = await pool.acquire()
-      const bound = createBoundSql(conn, helper)
+      let released = false
+      const state: BoundSqlState = {
+        txDepth: 0,
+        savepointCounter: 0,
+        assertActive: () => {
+          if (released) {
+            throw new Error('Connection handle already released')
+          }
+        }
+      }
+      const bound = createBoundSql(conn, helper, state)
+      const doRelease = (): void => {
+        if (released) return
+        released = true
+        pool.release(conn)
+      }
       const reserved = Object.assign(bound, {
         release(): void {
-          pool.release(conn)
+          doRelease()
         },
         end(): void {
-          pool.release(conn)
+          doRelease()
         }
       }) as ReservedSql
       return reserved
