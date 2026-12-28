@@ -143,6 +143,15 @@ describe('decodeTextRow', () => {
       message: ''
     })
 
+    // B10 regression: lastInsertId above MAX_SAFE_INTEGER stays exact.
+    const bigOk = Buffer.alloc(1 + 1 + 9 + 2 + 2)
+    bigOk[0] = 0x00
+    bigOk[1] = 0x01
+    bigOk[2] = 0xfe
+    bigOk.writeBigUInt64LE(9007199254740993n, 3)
+    bigOk.writeUInt16LE(2, 12)
+    expect(decodeOK(bigOk).lastInsertId).toBe(9007199254740993n)
+
     const err = decodeERR(
       Buffer.from([0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30, 0x78])
     )
@@ -285,7 +294,7 @@ describe('decodeTextRow', () => {
     expect(binaryRow.u8).toBe(1)
     expect(binaryRow.i16).toBe(0x1234)
     expect(binaryRow.i32).toBe(0x12345678)
-    expect(binaryRow.i64).toBe(8n)
+    expect(binaryRow.i64).toBe(8)
     expect(binaryRow.f).toBeCloseTo(1.5)
     expect(binaryRow.d).toBeCloseTo(2.5)
     expect(binaryRow.date).toBeInstanceOf(Date)
@@ -469,7 +478,7 @@ describe('decodeTextRow', () => {
     ])
 
     const binary = decodeBinaryRow(payload, cols)
-    expect(binary.ulong).toBe(9n)
+    expect(binary.ulong).toBe(9)
     expect(binary.datetimeMs).toBeInstanceOf(Date)
     expect(String(binary.timeMicros)).toContain('-')
     expect(binary.float2).toBeCloseTo(3.5)
@@ -738,6 +747,74 @@ describe('binary columns (C5 regression)', () => {
 
     const bitRow = decodeBinaryRow(payload, [createColumn('bits', Types.BIT)])
     expect(bitRow.bits).toEqual(rawBytes)
+  })
+})
+
+describe('bigint modes, float and datetime truncation (B7/B8/B9)', () => {
+  it('applies one bigintMode rule in both protocols', () => {
+    const col = [createColumn('big', Types.LONGLONG)]
+    const textRow = decodeTextRow(encodeTextValue('42'), col, {}, undefined, {
+      bigintMode: 'bigint'
+    })
+    expect(textRow.big).toBe(42n)
+    const binaryPayload = Buffer.concat([
+      Buffer.from([0x00, 0x00]),
+      (() => {
+        const b = Buffer.alloc(8)
+        b.writeBigInt64LE(42n)
+        return b
+      })()
+    ])
+    expect(decodeBinaryRow(binaryPayload, col).big).toBe(42)
+    expect(
+      decodeBinaryRow(binaryPayload, col, {}, { bigintMode: 'bigint' }).big
+    ).toBe(42n)
+    expect(
+      decodeBinaryRow(binaryPayload, col, {}, { bigintMode: 'number' }).big
+    ).toBe(42)
+  })
+
+  it('shortens binary FLOAT like the text protocol', () => {
+    const payload = Buffer.concat([
+      Buffer.from([0x00, 0x00]),
+      (() => {
+        const b = Buffer.alloc(4)
+        b.writeFloatLE(1.1)
+        return b
+      })()
+    ])
+    expect(decodeBinaryRow(payload, [createColumn('f', Types.FLOAT)]).f).toBe(
+      1.1
+    )
+  })
+
+  it('truncates fractional seconds instead of rounding (text protocol)', () => {
+    const row = decodeTextRow(encodeTextValue('2024-01-01 10:00:00.999999'), [
+      createColumn('ts', Types.DATETIME)
+    ])
+    expect((row.ts as Date).getSeconds()).toBe(0)
+    expect((row.ts as Date).getMilliseconds()).toBe(999)
+  })
+
+  it('supports dateStrings and timezone options', () => {
+    const col = [createColumn('ts', Types.DATETIME)]
+    const asString = decodeTextRow(
+      encodeTextValue('2024-01-01 10:00:00.999999'),
+      col,
+      {},
+      undefined,
+      { dateStrings: true }
+    )
+    expect(asString.ts).toBe('2024-01-01 10:00:00.999999')
+
+    const utc = decodeTextRow(
+      encodeTextValue('2024-01-01 12:00:00'),
+      col,
+      {},
+      undefined,
+      { timezone: '+02:00' }
+    ) as { ts: Date }
+    expect(utc.ts.toISOString()).toBe('2024-01-01T10:00:00.000Z')
   })
 })
 

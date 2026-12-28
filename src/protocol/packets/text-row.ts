@@ -1,6 +1,35 @@
 import { readLengthEncodedInt, readLengthEncodedString } from '../buffer-reader'
 import { Types } from '../../utils/constants'
-import type { ColumnInfo, MysqlTypeParsers, MysqlTypeParser } from '../../types'
+import type {
+  BigIntMode,
+  ColumnInfo,
+  MysqlTypeParsers,
+  MysqlTypeParser
+} from '../../types'
+
+export interface DecodeOptions {
+  bigintMode?: BigIntMode
+  dateStrings?: boolean
+  timezone?: string
+}
+
+export function castBigIntValue(value: bigint, mode: BigIntMode = 'safe'): number | bigint {
+  if (mode === 'bigint') return value
+  if (mode === 'number') return Number(value)
+  return value >= BigInt(Number.MIN_SAFE_INTEGER)
+    && value <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(value)
+    : value
+}
+
+export function parseTimezoneOffset(timezone?: string): number | null {
+  if (timezone === undefined || timezone === 'local') return null
+  if (timezone === 'UTC' || timezone === 'Z') return 0
+  const match = /^([+-])(\d{2}):?(\d{2})$/.exec(timezone)
+  if (!match) throw new Error(`Unsupported timezone: ${timezone}`)
+  const minutes = Number(match[2]) * 60 + Number(match[3])
+  return match[1] === '-' ? -minutes : minutes
+}
 
 type Row = Record<string, unknown>
 
@@ -53,33 +82,57 @@ function getTypeParser(
   }
 }
 
-function parseMysqlDate(raw: string): Date {
+function parseMysqlDate(raw: string, timezone?: string): Date {
   const [datePart, timePart] = raw.split(' ')
   const [year, month, day] = datePart.split('-').map(Number)
-  if (!timePart) return new Date(year, month - 1, day, 0, 0, 0, 0)
+  const offset = parseTimezoneOffset(timezone)
+
+  if (!timePart) {
+    if (offset === null) return new Date(year, month - 1, day, 0, 0, 0, 0)
+    return new Date(
+      Date.UTC(year, month - 1, day, 0, 0, 0, 0) - offset * 60_000
+    )
+  }
 
   const timeParts = timePart.split(':')
   const hours = Number(timeParts[0])
   const minutes = Number(timeParts[1] ?? 0)
   const sec = Number(timeParts[2] ?? 0)
   const seconds = Math.floor(sec)
-  const milliseconds = Math.round((sec - seconds) * 1000)
+  // Truncate (never round) fractional seconds in both protocols, so
+  // 10:00:00.999999 stays in the same second.
+  const milliseconds = Math.floor((sec - seconds) * 1000)
 
+  if (offset === null) {
+    return new Date(
+      year,
+      month - 1,
+      day,
+      hours,
+      minutes,
+      seconds,
+      milliseconds
+    )
+  }
   return new Date(
-    year,
-    month - 1,
-    day,
-    hours,
-    minutes,
-    seconds,
-    milliseconds
+    Date.UTC(
+      year,
+      month - 1,
+      day,
+      hours,
+      minutes,
+      seconds,
+      milliseconds
+    )
+    - offset * 60_000
   )
 }
 
 export function castTextValue(
   raw: string | null,
   col: ColumnInfo,
-  typeParsers: MysqlTypeParsers = {}
+  typeParsers: MysqlTypeParsers = {},
+  decodeOptions: DecodeOptions = {}
 ): unknown {
   if (raw === null) return null
 
@@ -99,11 +152,7 @@ export function castTextValue(
   }
 
   if (t === Types.LONGLONG) {
-    const n = BigInt(raw)
-    return n >= BigInt(Number.MIN_SAFE_INTEGER)
-      && n <= BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number(n)
-      : n
+    return castBigIntValue(BigInt(raw), decodeOptions.bigintMode)
   }
 
   if (t === Types.FLOAT || t === Types.DOUBLE) {
@@ -125,7 +174,8 @@ export function castTextValue(
 
   if (t === Types.DATE || t === Types.DATETIME || t === Types.TIMESTAMP) {
     if (!raw || raw.startsWith('0000')) return null
-    return parseMysqlDate(raw)
+    if (decodeOptions.dateStrings) return raw
+    return parseMysqlDate(raw, decodeOptions.timezone)
   }
 
   return raw
@@ -135,7 +185,8 @@ export function decodeTextRow(
   payload: Buffer,
   columns: ColumnInfo[],
   typeParsers: MysqlTypeParsers = {},
-  columnKeys?: string[]
+  columnKeys?: string[],
+  decodeOptions: DecodeOptions = {}
 ): Row {
   const row: Row = {}
   let offset = 0
@@ -157,7 +208,7 @@ export function decodeTextRow(
     else {
       const { value, bytesRead } = readLengthEncodedString(payload, offset)
       offset += bytesRead
-      row[key] = castTextValue(value, col, typeParsers)
+      row[key] = castTextValue(value, col, typeParsers, decodeOptions)
     }
   }
 
@@ -224,7 +275,8 @@ function readTextCellBytes(
 function compileCellReader(
   col: ColumnInfo,
   typeParsers: MysqlTypeParsers,
-  key: string
+  key: string,
+  decodeOptions: DecodeOptions = {}
 ): CellReader {
   if (isBinaryColumn(col)) {
     return (row, payload, offset) => {
@@ -264,6 +316,14 @@ function compileCellReader(
   }
 
   if (t === Types.LONGLONG) {
+    const mode = decodeOptions.bigintMode ?? 'safe'
+    if (mode === 'bigint') {
+      return (row, payload, offset) => {
+        const cell = readTextCell(payload, offset)
+        row[key] = cell.value === null ? null : BigInt(cell.value)
+        return cell.next
+      }
+    }
     // Fast path: <=15 digits always fits Number.MAX_SAFE_INTEGER, skipping
     // the BigInt allocation entirely. Fallback preserves exact precision.
     return (row, payload, offset) => {
@@ -274,7 +334,7 @@ function compileCellReader(
           ? null
           : raw.length <= 15
             ? Number(raw)
-            : castLONGLONGSlow(raw)
+            : castLONGLONGSlow(raw, mode)
       return cell.next
     }
   }
@@ -309,11 +369,20 @@ function compileCellReader(
   }
 
   if (t === Types.DATE || t === Types.DATETIME || t === Types.TIMESTAMP) {
+    if (decodeOptions.dateStrings) {
+      return (row, payload, offset) => {
+        const cell = readTextCell(payload, offset)
+        row[key] = cell.value === null || !cell.value || cell.value.startsWith('0000')
+          ? null
+          : cell.value
+        return cell.next
+      }
+    }
     return (row, payload, offset) => {
       const cell = readTextCell(payload, offset)
       row[key] = cell.value === null || !cell.value || cell.value.startsWith('0000')
         ? null
-        : parseMysqlDate(cell.value)
+        : parseMysqlDate(cell.value, decodeOptions.timezone)
       return cell.next
     }
   }
@@ -330,20 +399,18 @@ function compileCellReader(
   }
 }
 
-function castLONGLONGSlow(raw: string): bigint | number {
-  const n = BigInt(raw)
-  return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER)
-    ? Number(n)
-    : n
+function castLONGLONGSlow(raw: string, mode: BigIntMode = 'safe'): bigint | number {
+  return castBigIntValue(BigInt(raw), mode)
 }
 
 export function compileRowDecoder(
   columns: ColumnInfo[],
-  typeParsers: MysqlTypeParsers = {}
+  typeParsers: MysqlTypeParsers = {},
+  decodeOptions: DecodeOptions = {}
 ): CompiledRowDecoder {
   const keys = precomputeColumnKeys(columns)
   const readers = columns.map((col, i) =>
-    compileCellReader(col, typeParsers, keys[i]))
+    compileCellReader(col, typeParsers, keys[i], decodeOptions))
   return { keys, readers }
 }
 

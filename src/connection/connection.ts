@@ -187,6 +187,14 @@ export class Connection extends EventEmitter {
     return this._closed
   }
 
+  private get _decodeOptions() {
+    return {
+      bigintMode: this.options.bigintMode,
+      dateStrings: this.options.dateStrings,
+      timezone: this.options.timezone
+    }
+  }
+
   protected _createSocket(options: {
     host?: string
     port?: number
@@ -947,7 +955,7 @@ export class Connection extends EventEmitter {
 
         if (isEof || isOk) {
           state = 'rows'
-          decoder = compileRowDecoder(columns, this.options.types)
+          decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
           return
         }
 
@@ -955,7 +963,7 @@ export class Connection extends EventEmitter {
 
         if (fieldCount > 0 && columns.length >= fieldCount) {
           state = 'rows'
-          decoder = compileRowDecoder(columns, this.options.types)
+          decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
         }
         return
       }
@@ -992,11 +1000,11 @@ export class Connection extends EventEmitter {
           return
         }
         if (decoder === undefined) {
-          decoder = compileRowDecoder(columns, this.options.types)
+          decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
         }
         rows.push(
           binary
-            ? decodeBinaryRow(payload, columns, this.options.types)
+            ? decodeBinaryRow(payload, columns, this.options.types, this._decodeOptions)
             : decodeCompiledRow(payload, decoder)
         )
       }

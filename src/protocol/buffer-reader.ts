@@ -148,6 +148,21 @@ export function readLengthEncodedInt(
   return { value: null, bytesRead: 1 }
 }
 
+export function readLengthEncodedBigInt(
+  buffer: Buffer,
+  offset: number
+): { value: bigint | null, bytesRead: number } {
+  const first = buffer[offset]
+  if (first < 0xfb) return { value: BigInt(first), bytesRead: 1 }
+  if (first === 0xfc)
+    return { value: BigInt(buffer.readUInt16LE(offset + 1)), bytesRead: 3 }
+  if (first === 0xfd)
+    return { value: BigInt(readUInt24LE(buffer, offset + 1)), bytesRead: 4 }
+  if (first === 0xfe)
+    return { value: buffer.readBigUInt64LE(offset + 1), bytesRead: 9 }
+  return { value: null, bytesRead: 1 }
+}
+
 export function readLengthEncodedString(
   buffer: Buffer,
   offset: number

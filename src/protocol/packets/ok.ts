@@ -1,4 +1,7 @@
-import { readLengthEncodedInt } from '../buffer-reader'
+import {
+  readLengthEncodedBigInt,
+  readLengthEncodedInt
+} from '../buffer-reader'
 import type { OkPacket } from '../../types'
 
 export function decodeOK(payload: Buffer): OkPacket {
@@ -9,11 +12,17 @@ export function decodeOK(payload: Buffer): OkPacket {
     offset
   )
   offset += ar
-  const { value: lastInsertId, bytesRead: li } = readLengthEncodedInt(
+  const { value: lastInsertIdBig, bytesRead: li } = readLengthEncodedBigInt(
     payload,
     offset
   )
   offset += li
+  const lastInsertId
+    = lastInsertIdBig === null
+      ? 0
+      : lastInsertIdBig <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(lastInsertIdBig)
+        : lastInsertIdBig
 
   const statusFlags = payload.readUInt16LE(offset)
   offset += 2
@@ -23,7 +32,7 @@ export function decodeOK(payload: Buffer): OkPacket {
 
   return {
     affectedRows: (affectedRows ?? 0) as number,
-    lastInsertId: (lastInsertId ?? 0) as number,
+    lastInsertId,
     statusFlags,
     warnings,
     message

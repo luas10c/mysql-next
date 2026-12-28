@@ -2,11 +2,29 @@ import { readLengthEncodedInt } from '../buffer-reader'
 import { Types, FieldFlags } from '../../utils/constants'
 import type { ColumnInfo, MysqlTypeParsers } from '../../types'
 import {
+  castBigIntValue,
   castTextValue,
   isBinaryColumn,
+  parseTimezoneOffset,
   precomputeColumnKeys,
-  readLengthEncodedBytes
+  readLengthEncodedBytes,
+  type DecodeOptions
 } from './text-row'
+
+function pad(value: number, width: number): string {
+  return String(value).padStart(width, '0')
+}
+
+/** Shortest decimal that round-trips to the same float32, matching the
+ * text protocol instead of leaking 1.100000023841858 for 1.1. */
+export function float32Shortest(value: number): number {
+  if (!Number.isFinite(value) || value === 0) return value
+  for (let precision = 1; precision <= 9; precision++) {
+    const text = value.toPrecision(precision)
+    if (Math.fround(Number(text)) === value) return Number(text)
+  }
+  return value
+}
 
 type Row = Record<string, unknown>
 
@@ -15,7 +33,11 @@ interface BinaryValueResult {
   bytesRead: number
 }
 
-function readBinaryDateTime(buf: Buffer, offset: number): BinaryValueResult {
+function readBinaryDateTime(
+  buf: Buffer,
+  offset: number,
+  decodeOptions: DecodeOptions = {}
+): BinaryValueResult {
   const length = buf.readUInt8(offset)
 
   if (length === 0) return { value: null, bytesRead: 1 }
@@ -26,18 +48,45 @@ function readBinaryDateTime(buf: Buffer, offset: number): BinaryValueResult {
   const hours = length >= 7 ? buf.readUInt8(offset + 5) : 0
   const minutes = length >= 7 ? buf.readUInt8(offset + 6) : 0
   const seconds = length >= 7 ? buf.readUInt8(offset + 7) : 0
-  const milliseconds
-    = length === 11 ? Math.floor(buf.readUInt32LE(offset + 8) / 1000) : 0
+  const micros = length === 11 ? buf.readUInt32LE(offset + 8) : 0
+  // Truncate microseconds to milliseconds, like the text protocol.
+  const milliseconds = Math.floor(micros / 1000)
 
+  if (decodeOptions.dateStrings) {
+    const date = `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}`
+    if (length < 7) return { value: date, bytesRead: length + 1 }
+    const time = `${pad(hours, 2)}:${pad(minutes, 2)}:${pad(seconds, 2)}`
+    const fraction = length === 11 ? `.${pad(micros, 6)}` : ''
+    return { value: `${date} ${time}${fraction}`, bytesRead: length + 1 }
+  }
+
+  const offsetMinutes = parseTimezoneOffset(decodeOptions.timezone)
+  if (offsetMinutes === null) {
+    return {
+      value: new Date(
+        year,
+        month - 1,
+        day,
+        hours,
+        minutes,
+        seconds,
+        milliseconds
+      ),
+      bytesRead: length + 1
+    }
+  }
   return {
     value: new Date(
-      year,
-      month - 1,
-      day,
-      hours,
-      minutes,
-      seconds,
-      milliseconds
+      Date.UTC(
+        year,
+        month - 1,
+        day,
+        hours,
+        minutes,
+        seconds,
+        milliseconds
+      )
+      - offsetMinutes * 60_000
     ),
     bytesRead: length + 1
   }
@@ -68,7 +117,8 @@ export function readBinaryValue(
   buf: Buffer,
   offset: number,
   col: ColumnInfo,
-  typeParsers: MysqlTypeParsers = {}
+  typeParsers: MysqlTypeParsers = {},
+  decodeOptions: DecodeOptions = {}
 ): BinaryValueResult {
   const t = col.columnType
 
@@ -103,15 +153,16 @@ export function readBinaryValue(
       = col.flags & FieldFlags.UNSIGNED
         ? buf.readBigUInt64LE(offset)
         : buf.readBigInt64LE(offset)
-    return { value: v, bytesRead: 8 }
+    return { value: castBigIntValue(v, decodeOptions.bigintMode), bytesRead: 8 }
   }
 
-  if (t === Types.FLOAT) return { value: buf.readFloatLE(offset), bytesRead: 4 }
+  if (t === Types.FLOAT)
+    return { value: float32Shortest(buf.readFloatLE(offset)), bytesRead: 4 }
   if (t === Types.DOUBLE)
     return { value: buf.readDoubleLE(offset), bytesRead: 8 }
 
   if (t === Types.DATE || t === Types.DATETIME || t === Types.TIMESTAMP) {
-    return readBinaryDateTime(buf, offset)
+    return readBinaryDateTime(buf, offset, decodeOptions)
   }
 
   if (t === Types.TIME) {
@@ -130,7 +181,7 @@ export function readBinaryValue(
       ? null
       : buf.toString('utf8', offset + lb, offset + lb + rawLen)
   return {
-    value: castTextValue(raw, col, typeParsers),
+    value: castTextValue(raw, col, typeParsers, decodeOptions),
     bytesRead: lb + rawLen
   }
 }
@@ -138,7 +189,8 @@ export function readBinaryValue(
 export function decodeBinaryRow(
   payload: Buffer,
   columns: ColumnInfo[],
-  typeParsers: MysqlTypeParsers = {}
+  typeParsers: MysqlTypeParsers = {},
+  decodeOptions: DecodeOptions = {}
 ): Row {
   const row: Row = {}
   let offset = 1
@@ -163,7 +215,8 @@ export function decodeBinaryRow(
       payload,
       offset,
       columns[i],
-      typeParsers
+      typeParsers,
+      decodeOptions
     )
     row[key] = value
     offset += bytesRead

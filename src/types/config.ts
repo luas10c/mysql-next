@@ -23,6 +23,12 @@ export interface MysqlTypeParsers {
 
 export type SslOptions = boolean | TlsConnectionOptions
 
+/** How LONGLONG (BIGINT) values are returned in both protocols:
+ * `safe` (default) returns number within the safe-integer range and
+ * bigint outside it; `bigint` always returns bigint; `number` always
+ * returns number (possibly losing precision). */
+export type BigIntMode = 'safe' | 'bigint' | 'number'
+
 export interface ConnectionOptions {
   host?: string
   port?: number
@@ -35,6 +41,17 @@ export interface ConnectionOptions {
   types?: MysqlTypeParsers
   prepare?: boolean
   maxStatements?: number
+  bigintMode?: BigIntMode
+  /** Return DATE/DATETIME/TIMESTAMP values as strings instead of Date. */
+  dateStrings?: boolean
+  /** Interpret datetime values in this zone: 'UTC', '+HH:MM' or '-HH:MM'. */
+  timezone?: string
+  /** Reject (and destroy the connection) when a result exceeds this many rows. */
+  maxRows?: number
+  /** Default per-query timeout in milliseconds. */
+  queryTimeout?: number
+  /** Enable TCP keepalive with this initial delay in ms (default 10000). */
+  keepAlive?: number | false
 }
 
 export interface PoolOptions extends ConnectionOptions {
@@ -64,7 +81,8 @@ export type SqlPrimitive =
 
 export interface OkPacket {
   affectedRows: number
-  lastInsertId: number
+  /** number within the safe-integer range, bigint above it. */
+  lastInsertId: number | bigint
   statusFlags: number
   warnings: number
   message: string
