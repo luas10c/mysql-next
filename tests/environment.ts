@@ -7,7 +7,7 @@ import { config } from 'dotenv'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 
-import { mysql } from '../src/index'
+import { mysql } from '../dist/index.js'
 
 const rootDir = process.cwd()
 config({ path: join(rootDir, '.env.local'), quiet: true })
@@ -78,6 +78,7 @@ export default class JestEnvironment extends NodeEnvironment {
     this._tempDatabase = tempDatabase
     this._adminUrl = adminUrl
     process.env.DATABASE_URL = tempUrl
+    this.global.process.env.DATABASE_URL = tempUrl
 
     try {
       await withClient(adminUrl, async (adminSql) => {
@@ -113,6 +114,7 @@ export default class JestEnvironment extends NodeEnvironment {
 
     if (this._originalDatabaseUrl !== undefined) {
       process.env.DATABASE_URL = this._originalDatabaseUrl
+      this.global.process.env.DATABASE_URL = this._originalDatabaseUrl
     }
 
     await super.teardown()

@@ -62,10 +62,17 @@ const BINARY_COLUMN_TYPES = new Set<number>([
   Types.GEOMETRY
 ])
 
-/** Binary columns (charset 63 or blob/bit/geometry types) must never be
- * decoded as UTF-8 text; their raw bytes are returned as Buffer. */
+const STRING_COLUMN_TYPES = new Set<number>([
+  Types.STRING,
+  Types.VAR_STRING,
+  Types.VARCHAR
+])
+
+/** Binary columns (blob/bit/geometry, or string types with charset 63) must
+ * never be decoded as UTF-8 text; their raw bytes are returned as Buffer. */
 export function isBinaryColumn(col: ColumnInfo): boolean {
-  return col.charsetNr === 63 || BINARY_COLUMN_TYPES.has(col.columnType)
+  if (BINARY_COLUMN_TYPES.has(col.columnType)) return true
+  return col.charsetNr === 63 && STRING_COLUMN_TYPES.has(col.columnType)
 }
 
 export function readLengthEncodedBytes(

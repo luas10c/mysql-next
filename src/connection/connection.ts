@@ -565,10 +565,10 @@ export class Connection extends EventEmitter {
       // Handshake is complete: drop the resolved password from memory.
       // No post-auth flow (COM_RESET_CONNECTION, etc.) re-authenticates.
       this._resolvedPassword = null
-      const resolve = this._current!.resolve as (v: unknown) => void
+      const current = this._current!
       this._current = null
       this._drainQueue()
-      resolve(this)
+      ;(current.resolve as ((v: unknown) => void) | undefined)?.(this)
       return
     }
 

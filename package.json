@@ -30,7 +30,7 @@
     "lint": "eslint --cache --concurrency=auto",
     "test": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --passWithNoTests",
     "test:ci": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --passWithNoTests --ci",
-    "test:integration": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --testMatch='<rootDir>/tests/integration/**/*.spec.ts' --testEnvironment='<rootDir>/tests/environment.ts' --runInBand --passWithNoTests",
+    "test:integration": "npm run build && node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --testMatch='<rootDir>/tests/integration/**/*.spec.ts' --testEnvironment='<rootDir>/tests/environment.ts' --runInBand --passWithNoTests",
     "test:watch": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --passWithNoTests --watch",
     "test:watchAll": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --passWithNoTests --watchAll",
     "test:coverage": "node --experimental-vm-modules --no-warnings ./node_modules/.bin/jest --passWithNoTests --coverage",
