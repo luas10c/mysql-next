@@ -1,4 +1,4 @@
-import { hash } from 'node:crypto'
+import { constants as cryptoConstants, hash, publicEncrypt } from 'node:crypto'
 
 function xor(a: Buffer, b: Buffer): Buffer {
   const result = Buffer.allocUnsafe(a.length)
@@ -19,6 +19,22 @@ export function scrambleNativePassword(
   const stage2 = hash('sha1', stage1, 'buffer')
   const stage3 = hash('sha1', Buffer.concat([scramble, stage2]), 'buffer')
   return xor(stage1, stage3)
+}
+
+/** Encrypt a caching_sha2 password for RSA key exchange: XOR the
+ * NUL-terminated password with the scramble, then RSA-encrypt it with
+ * the server public key (PKCS#1 v1.5), as MySQL expects. */
+export function encryptCachingSha2Password(
+  password: string,
+  scramble: Buffer,
+  publicKey: string | Buffer
+): Buffer {
+  if (!password) return Buffer.from([0])
+  const plain = xor(Buffer.from(password + '\0', 'utf8'), scramble)
+  return publicEncrypt(
+    { key: publicKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
+    plain
+  )
 }
 
 export function scrambleCachingSha2Password(

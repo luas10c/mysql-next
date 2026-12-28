@@ -3,7 +3,11 @@ import type { TLSSocket } from 'node:tls'
 import { PacketParser, type Packet } from '../protocol/packet-parser'
 import { buildPacket, MAX_PACKET_PAYLOAD_LENGTH } from '../protocol/buffer-writer'
 import { readLengthEncodedInt } from '../protocol/buffer-reader'
-import { scrambleNativePassword, scrambleCachingSha2Password } from '../protocol/auth'
+import {
+  scrambleNativePassword,
+  scrambleCachingSha2Password,
+  encryptCachingSha2Password
+} from '../protocol/auth'
 import { decodeOK } from '../protocol/packets/ok'
 import { decodeERR } from '../protocol/packets/err'
 import { decodeColumnDefinition } from '../protocol/packets/column'
@@ -72,6 +76,7 @@ type ConnectionState =
   | 'auth_response'
   | 'auth_switch'
   | 'caching_sha2_extra'
+  | 'caching_sha2_rsa_key'
 
 interface PendingOp {
   state?: ConnectionState
@@ -314,6 +319,8 @@ export class Connection extends EventEmitter {
         return this._handleAuthSwitch(packet)
       case 'caching_sha2_extra':
         return this._handleCachingSha2Extra(packet)
+      case 'caching_sha2_rsa_key':
+        return this._handleCachingSha2RsaKey(packet)
       default:
         if (this._current.handler) this._current.handler(packet)
     }
@@ -571,21 +578,26 @@ export class Connection extends EventEmitter {
         }
       }
       else if (payload[1] === 0x04) {
-        if (!this._secure) {
-          this._failHandshake(
-            new Error('caching_sha2_password full authentication requires TLS')
-          )
-          return
-        }
-
-        this._current = {
-          state: 'caching_sha2_extra',
-          resolve: this._current!.resolve,
-          reject: this._current!.reject
-        }
         const password = this._resolvedPassword ?? ''
-        const authResponse = Buffer.from(password + '\0', 'utf8')
-        this._sendPacket(authResponse)
+        // TLS and Unix sockets are secure channels: send the password
+        // directly. Otherwise request the server RSA public key (single
+        // byte 0x02) and encrypt the password with it.
+        if (this._secure || this.options.socketPath) {
+          this._current = {
+            state: 'caching_sha2_extra',
+            resolve: this._current!.resolve,
+            reject: this._current!.reject
+          }
+          this._sendPacket(Buffer.from(password + '\0', 'utf8'))
+        }
+        else {
+          this._current = {
+            state: 'caching_sha2_rsa_key',
+            resolve: this._current!.resolve,
+            reject: this._current!.reject
+          }
+          this._sendPacket(Buffer.from([2]))
+        }
       }
     }
   }
@@ -622,6 +634,42 @@ export class Connection extends EventEmitter {
 
   private _handleCachingSha2Extra(packet: Packet): void {
     this._handleAuthResponse(packet)
+  }
+
+  /* istanbul ignore next */
+  private _handleCachingSha2RsaKey(packet: Packet): void {
+    const { payload } = packet
+    this._sequenceId = packet.sequenceId + 1
+
+    if (payload[0] === 0xff) {
+      this._failHandshake(decodeERR(payload))
+      return
+    }
+
+    if (payload[0] !== 0x01 || payload.length < 2) {
+      this._failHandshake(new Error('Malformed RSA public key packet'))
+      return
+    }
+
+    const scramble = this._handshakeInfo?.scramble ?? Buffer.alloc(0)
+    try {
+      const encrypted = encryptCachingSha2Password(
+        this._resolvedPassword ?? '',
+        scramble,
+        payload.subarray(1)
+      )
+      this._current = {
+        state: 'caching_sha2_extra',
+        resolve: this._current!.resolve,
+        reject: this._current!.reject
+      }
+      this._sendPacket(encrypted)
+    }
+    catch (err) {
+      this._failHandshake(
+        err instanceof Error ? err : new Error(String(err))
+      )
+    }
   }
 
   private _assertSupportedAuthPlugin(

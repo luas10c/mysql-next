@@ -1,5 +1,10 @@
 import { describe, expect, it, jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
+import {
+  constants as cryptoConstants,
+  generateKeyPairSync,
+  privateDecrypt
+} from 'node:crypto'
 import type { MockInstance } from 'jest-mock'
 import { Connection } from '../../src/connection/connection'
 import {
@@ -117,6 +122,7 @@ type ConnTestDouble = Omit<
   _handleAuthResponse: Mockable<(packet: Packet) => void>
   _handleAuthSwitch: Mockable<(packet: Packet) => void>
   _handleCachingSha2Extra: Mockable<(packet: Packet) => void>
+  _handleCachingSha2RsaKey: Mockable<(packet: Packet) => void>
   _handleAuthSwitchRequest: Mockable<(packet: Packet) => void>
   _drainQueue: Mockable<() => void>
   _finishCurrent: Mockable<() => void>
@@ -579,12 +585,47 @@ describe('Connection runtime helpers', () => {
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x03]))
     expect(cacheConn._current!.state).toBe('auth_response')
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x04]))
-    expect(cacheConn._sendPacket).not.toHaveBeenCalled()
-    expect(cacheConn._current).toBeNull()
-    expect(cacheReject).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: 'caching_sha2_password full authentication requires TLS'
+    // B1 regression: insecure channel requests the RSA public key (byte 2)
+    // instead of failing authentication outright.
+    expect(cacheConn._sendPacket).toHaveBeenCalledWith(Buffer.from([2]))
+    expect(cacheConn._current!.state).toBe('caching_sha2_rsa_key')
+    expect(cacheReject).not.toHaveBeenCalled()
+    {
+      const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048
       })
+      const pem = publicKey.export({ type: 'spki', format: 'pem' }) as string
+      cacheConn._sendPacket = jest.fn()
+      cacheConn._handleCachingSha2RsaKey(
+        packet(0, Buffer.concat([Buffer.from([0x01]), Buffer.from(pem)]))
+      )
+      expect(cacheConn._current!.state).toBe('caching_sha2_extra')
+      const sent = (cacheConn._sendPacket as jest.Mock).mock.calls[0][0] as Buffer
+      expect(sent.length).toBe(256)
+      const plain = privateDecrypt(
+        { key: privateKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
+        sent
+      )
+      const scramble = Buffer.from('12345678901234567890')
+      const expected = Buffer.alloc('secret\0'.length)
+      for (let i = 0; i < expected.length; i++) {
+        expected[i] = Buffer.from('secret\0')[i] ^ scramble[i % scramble.length]
+      }
+      expect(plain).toEqual(expected)
+      void pem
+    }
+
+    // Unix sockets count as secure channels for caching_sha2.
+    const unixCacheConn = new Connection({
+      password: 'secret',
+      socketPath: '/tmp/mysql.sock'
+    }) as unknown as ConnTestDouble
+    unixCacheConn._current = { resolve: jest.fn(), reject: jest.fn() }
+    unixCacheConn._sendPacket = jest.fn()
+    unixCacheConn._resolvedPassword = 'secret'
+    unixCacheConn._handleAuthResponse(packet(0, [0x01, 0x04]))
+    expect(unixCacheConn._sendPacket).toHaveBeenCalledWith(
+      Buffer.from('secret\0', 'utf8')
     )
 
     const secureCacheConn = new Connection({ password: 'secret' }) as unknown as ConnTestDouble
