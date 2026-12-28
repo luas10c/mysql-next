@@ -69,7 +69,7 @@ describe('index api', () => {
         'mysql://user:pass@localhost:3306/db?ssl=false&rejectUnauthorized=false&connectTimeout=10'
       )
     ).toMatchObject({
-      ssl: { rejectUnauthorized: false },
+      ssl: false,
       connectTimeout: 10
     })
   })

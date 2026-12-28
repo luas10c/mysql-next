@@ -21,7 +21,8 @@ describe('connection-string utils', () => {
     expect(parsed.max).toBe(20)
     expect(parsed.idleTimeout).toBe(60000)
     expect(parsed.acquireTimeout).toBe(15000)
-    expect(parsed.ssl).toEqual({ rejectUnauthorized: false })
+    // S4 regression: ssl=false wins; rejectUnauthorized must not enable TLS.
+    expect(parsed.ssl).toBe(false)
   })
 
   it('rejects unsupported protocols', () => {
@@ -30,17 +31,52 @@ describe('connection-string utils', () => {
     )
   })
 
-  it('ignores invalid numeric params and preserves valid zero values', () => {
-    const invalid = parseConnectionString(
-      'mysql://localhost/db?max=abc&connectTimeout=1.5&idleTimeout=-10&acquireTimeout=NaN'
-    )
-    expect(invalid.max).toBeUndefined()
-    expect(invalid.connectTimeout).toBeUndefined()
-    expect(invalid.idleTimeout).toBeUndefined()
-    expect(invalid.acquireTimeout).toBeUndefined()
+  it('rejects invalid numeric params and preserves valid zero values', () => {
+    expect(() =>
+      parseConnectionString(
+        'mysql://localhost/db?max=abc&connectTimeout=1.5&idleTimeout=-10&acquireTimeout=NaN'
+      )).toThrow('Invalid value for connection parameter: connectTimeout')
 
     const zero = parseConnectionString('mysql://localhost/db?max=0')
     expect(zero.max).toBe(0)
+  })
+
+  it('rejects unknown params and ssl values instead of ignoring them (S2)', () => {
+    expect(() =>
+      parseConnectionString('mysql://localhost/db?ssl-mode=REQUIREDX')).toThrow('ssl-mode')
+    expect(() =>
+      parseConnectionString('mysql://localhost/db?unknown=1')).toThrow('Unsupported connection parameter: unknown')
+    expect(() =>
+      parseConnectionString('mysql://localhost/db?ssl=maybe')).toThrow('Invalid value for connection parameter: ssl')
+    expect(
+      parseConnectionString('mysql://localhost/db?ssl-mode=REQUIRED').ssl
+    ).toBe(true)
+    expect(
+      parseConnectionString('mysql://localhost/db?ssl-mode=DISABLED').ssl
+    ).toBe(false)
+    expect(
+      parseConnectionString('mysql://localhost/db?rejectUnauthorized=false')
+        .ssl
+    ).toEqual({ rejectUnauthorized: false })
+  })
+
+  it('does not leak the password in invalid URL errors (S3)', () => {
+    let caught: unknown
+    try {
+      parseConnectionString('mysql://user:s3cret@host:99999/db')
+    }
+    catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).not.toContain('s3cret')
+    expect((caught as { input?: unknown }).input).toBeUndefined()
+  })
+
+  it('strips brackets from IPv6 hosts (B18)', () => {
+    expect(parseConnectionString('mysql://user@[::1]:3306/db').host).toBe(
+      '::1'
+    )
   })
 
   it('resolves options for both connection and pool with overrides', () => {
