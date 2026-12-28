@@ -17,7 +17,11 @@ import {
   decodeCompiledRow,
   type CompiledRowDecoder
 } from '../protocol/packets/text-row'
-import { decodeBinaryRow } from '../protocol/packets/binary-row'
+import {
+  compileBinaryRowDecoder,
+  decodeCompiledBinaryRow,
+  type CompiledBinaryRowDecoder
+} from '../protocol/packets/binary-row'
 import { Capabilities, Commands, ServerStatus } from '../utils/constants'
 import {
   createNetSocket,
@@ -1003,6 +1007,7 @@ export class Connection extends EventEmitter {
     let state: ResultState = 'field_count'
     let columns: ColumnInfo[] = []
     let decoder: CompiledRowDecoder | undefined
+    let binaryDecoder: CompiledBinaryRowDecoder | undefined
     let rows: Record<string, unknown>[] = []
     const results: QueryResult[] = []
 
@@ -1013,6 +1018,7 @@ export class Connection extends EventEmitter {
       columns = []
       rows = []
       decoder = undefined
+      binaryDecoder = undefined
       fieldCount = 0
     }
 
@@ -1067,6 +1073,9 @@ export class Connection extends EventEmitter {
         if (isEof || isOk) {
           state = 'rows'
           decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
+          if (binary) {
+            binaryDecoder = compileBinaryRowDecoder(columns, this.options.types, this._decodeOptions)
+          }
           return
         }
 
@@ -1075,6 +1084,9 @@ export class Connection extends EventEmitter {
         if (fieldCount > 0 && columns.length >= fieldCount) {
           state = 'rows'
           decoder = compileRowDecoder(columns, this.options.types, this._decodeOptions)
+          if (binary) {
+            binaryDecoder = compileBinaryRowDecoder(columns, this.options.types, this._decodeOptions)
+          }
         }
         return
       }
@@ -1115,7 +1127,14 @@ export class Connection extends EventEmitter {
         }
         rows.push(
           binary
-            ? decodeBinaryRow(payload, columns, this.options.types, this._decodeOptions)
+            ? decodeCompiledBinaryRow(
+                payload,
+                (binaryDecoder ??= compileBinaryRowDecoder(
+                  columns,
+                  this.options.types,
+                  this._decodeOptions
+                ))
+              )
             : decodeCompiledRow(payload, decoder)
         )
       }

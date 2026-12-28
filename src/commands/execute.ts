@@ -89,8 +89,7 @@ export function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
   return buf
 }
 
-export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
-  const writer = new BufferWriter()
+function writeValues(writer: BufferWriter, values: SqlPrimitive[]): void {
   for (const val of values) {
     if (val === null || val === undefined) continue
 
@@ -133,6 +132,11 @@ export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
       throw new TypeError(`Unsupported parameter type: ${typeof val}`)
     }
   }
+}
+
+export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
+  const writer = new BufferWriter()
+  writeValues(writer, values)
   return writer.toBuffer()
 }
 
@@ -140,24 +144,22 @@ export function buildExecutePayload(
   stmtId: number,
   values: SqlPrimitive[]
 ): Buffer {
-  const nullBitmapSize = Math.ceil(values.length / 8)
-  const nullBitmap = Buffer.alloc(nullBitmapSize, 0)
+  // Assemble header, null bitmap, types and values in a single buffer
+  // instead of concatenating (and copying) each part separately.
+  const writer = new BufferWriter()
+  writer.writeUInt8(0x17) // COM_STMT_EXECUTE
+  writer.writeUInt32LE(stmtId)
+  writer.writeUInt8(0x00)
+  writer.writeUInt32LE(1)
+
+  const nullBitmap = Buffer.alloc(Math.ceil(values.length / 8), 0)
   values.forEach((v, i) => {
     if (v === null || v === undefined)
       nullBitmap[Math.floor(i / 8)] |= 1 << (i % 8)
   })
-
-  const stmtIdBuf = Buffer.alloc(4)
-  stmtIdBuf.writeUInt32LE(stmtId, 0)
-
-  return Buffer.concat([
-    Buffer.from([0x17]), // COM_STMT_EXECUTE
-    stmtIdBuf,
-    Buffer.from([0x00]),
-    Buffer.from([0x01, 0x00, 0x00, 0x00]),
-    nullBitmap,
-    Buffer.from([0x01]),
-    buildTypeBuffer(values),
-    buildValuesBuffer(values)
-  ])
+  writer.writeBuffer(nullBitmap)
+  writer.writeUInt8(0x01)
+  writer.writeBuffer(buildTypeBuffer(values))
+  writeValues(writer, values)
+  return writer.toBuffer()
 }

@@ -6,7 +6,6 @@ const MAX_PACKET_PAYLOAD_LENGTH = 0xffffff
 // MySQL protocol hard limit: max_allowed_packet can never exceed 1GB.
 // Guarding the accumulated size prevents OOM from hostile/truncated streams.
 const DEFAULT_MAX_TOTAL_PACKET_SIZE = 0x40000000
-const EMPTY_BUFFER = Buffer.alloc(0)
 
 export interface Packet {
   sequenceId: number
@@ -16,7 +15,10 @@ export interface Packet {
 export type PacketCallback = (packet: Packet) => void
 
 export class PacketParser extends EventEmitter {
-  private _buffer: Buffer = EMPTY_BUFFER
+  // Chunks are accumulated without copying; they are concatenated once a
+  // complete packet is buffered (previously every push copied the whole
+  // accumulated buffer, which is quadratic for large packets).
+  private _chunks: Buffer[] = []
   private _bytesBuffered = 0
   private _largePacketChunks: Buffer[] = []
   private _largePacketBytes = 0
@@ -38,32 +40,56 @@ export class PacketParser extends EventEmitter {
   }
 
   push(chunk: Buffer): void {
-    if (this._bytesBuffered === 0) {
-      this._buffer = chunk
-      this._bytesBuffered = chunk.length
-    }
-    else {
-      const newBuf = Buffer.allocUnsafe(this._bytesBuffered + chunk.length)
-      this._buffer.copy(newBuf, 0, 0, this._bytesBuffered)
-      chunk.copy(newBuf, this._bytesBuffered)
-      this._buffer = newBuf
-      this._bytesBuffered = newBuf.length
-    }
+    if (chunk.length === 0) return
+    this._chunks.push(chunk)
+    this._bytesBuffered += chunk.length
     this._parse()
   }
 
-  private _parse(): void {
-    let offset = 0
+  private _firstPacketLength(): number | null {
+    if (this._bytesBuffered < HEADER_SIZE) return null
+    let header: Buffer
+    const first = this._chunks[0]
+    if (first.length >= HEADER_SIZE) {
+      header = first
+    }
+    else {
+      const parts: Buffer[] = []
+      let needed = HEADER_SIZE
+      for (const chunk of this._chunks) {
+        const take = chunk.subarray(0, needed)
+        parts.push(take)
+        needed -= take.length
+        if (needed === 0) break
+      }
+      header = Buffer.concat(parts, HEADER_SIZE)
+    }
+    return HEADER_SIZE + readUInt24LE(header, 0)
+  }
 
-    while (this._bytesBuffered - offset >= HEADER_SIZE) {
-      const payloadLen = readUInt24LE(this._buffer, offset)
+  private _parse(): void {
+    const firstPacketLength = this._firstPacketLength()
+    if (firstPacketLength === null || this._bytesBuffered < firstPacketLength) {
+      return
+    }
+
+    const buffer = this._chunks.length === 1
+      ? this._chunks[0]
+      : Buffer.concat(this._chunks, this._bytesBuffered)
+    const total = buffer.length
+    this._chunks = []
+    this._bytesBuffered = 0
+
+    let offset = 0
+    while (total - offset >= HEADER_SIZE) {
+      const payloadLen = readUInt24LE(buffer, offset)
       const packetLen = HEADER_SIZE + payloadLen
 
-      if (this._bytesBuffered - offset < packetLen) break
+      if (total - offset < packetLen) break
 
       const packetOffset = offset + HEADER_SIZE
-      const sequenceId = this._buffer[offset + 3]
-      const payload = this._buffer.subarray(
+      const sequenceId = buffer[offset + 3]
+      const payload = buffer.subarray(
         packetOffset,
         packetOffset + payloadLen
       )
@@ -111,15 +137,9 @@ export class PacketParser extends EventEmitter {
       }
     }
 
-    if (offset === 0) return
-
-    const remaining = this._bytesBuffered - offset
-    if (remaining === 0) {
-      this._buffer = EMPTY_BUFFER
-      this._bytesBuffered = 0
-    }
-    else {
-      this._buffer = this._buffer.subarray(offset)
+    const remaining = total - offset
+    if (remaining > 0) {
+      this._chunks = [buffer.subarray(offset)]
       this._bytesBuffered = remaining
     }
   }

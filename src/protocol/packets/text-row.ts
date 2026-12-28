@@ -249,36 +249,55 @@ export interface CompiledRowDecoder {
   rowsAsArray?: boolean
 }
 
+// Reusable scratch returned by readTextCell: callers consume it
+// synchronously before the next call, avoiding one allocation per cell.
+const cellScratch: { value: string | null, next: number } = {
+  value: null,
+  next: 0
+}
+
 function readTextCell(
   payload: Buffer,
   offset: number
 ): { value: string | null, next: number } {
   const len = payload[offset]
   if (len === 0xfb) {
-    return { value: null, next: offset + 1 }
+    cellScratch.value = null
+    cellScratch.next = offset + 1
+    return cellScratch
   }
   if (len < 0xfb) {
-    return { value: payload.toString('utf8', offset + 1, offset + 1 + len), next: offset + 1 + len }
+    cellScratch.value = payload.toString('utf8', offset + 1, offset + 1 + len)
+    cellScratch.next = offset + 1 + len
+    return cellScratch
   }
   if (len === 0xfc) {
     const end = payload.readUInt16LE(offset + 1)
-    return { value: payload.toString('utf8', offset + 3, offset + 3 + end), next: offset + 3 + end }
+    cellScratch.value = payload.toString('utf8', offset + 3, offset + 3 + end)
+    cellScratch.next = offset + 3 + end
+    return cellScratch
   }
   if (len === 0xfd) {
     const b0 = payload[offset + 1]
     const b1 = payload[offset + 2]
     const b2 = payload[offset + 3]
     const size = b0 | (b1 << 8) | (b2 << 16)
-    return { value: payload.toString('utf8', offset + 4, offset + 4 + size), next: offset + 4 + size }
+    cellScratch.value = payload.toString('utf8', offset + 4, offset + 4 + size)
+    cellScratch.next = offset + 4 + size
+    return cellScratch
   }
   if (len === 0xfe) {
     const big = payload.readBigUInt64LE(offset + 1)
     const size = Number(big)
-    return { value: payload.toString('utf8', offset + 9, offset + 9 + size), next: offset + 9 + size }
+    cellScratch.value = payload.toString('utf8', offset + 9, offset + 9 + size)
+    cellScratch.next = offset + 9 + size
+    return cellScratch
   }
 
   // Remaining marker byte: treat as NULL, mirroring the legacy decoder.
-  return { value: null, next: offset + 1 }
+  cellScratch.value = null
+  cellScratch.next = offset + 1
+  return cellScratch
 }
 
 function readTextCellBytes(
