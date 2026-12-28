@@ -1059,6 +1059,88 @@ describe('more decoder branches', () => {
         { timezone: 'local' }
       ).dt
     ).toBeInstanceOf(Date)
+
+    expect(
+      decodeCompiledRow(
+        Buffer.concat([Buffer.from([0xfb]), encodeTextValue('-42'), encodeTextValue('7')]),
+        compileRowDecoder([
+          createColumn('a', Types.LONG),
+          createColumn('b', Types.LONG),
+          createColumn('c', Types.LONG)
+        ])
+      )
+    ).toEqual({ a: null, b: -42, c: 7 })
+
+    const binProto = decodeBinaryRow(
+      Buffer.concat([Buffer.from([0x00, 0x00]), Buffer.from([5, 0, 0, 0])]),
+      [createColumn('__proto__', Types.LONG)]
+    )
+    expect(Object.prototype.hasOwnProperty.call(binProto, '__proto__')).toBe(true)
+    expect(binProto['__proto__']).toBe(5)
+
+    const binNull = decodeBinaryRow(Buffer.from([0x00]), [
+      createColumn('n', Types.NULL)
+    ])
+    expect(binNull.n).toBeNull()
+
+    const binDt = decodeBinaryRow(
+      Buffer.concat([Buffer.from([0x00, 0x00]), Buffer.from([4, 0xe8, 0x07, 1, 2])]),
+      [createColumn('d', Types.DATE)]
+    )
+    expect(binDt.d).toBeInstanceOf(Date)
+
+    expect(
+      decodeCompiledRow(
+        Buffer.from([0xfc, 0x02, 0x00, 0x34, 0x32]),
+        compileRowDecoder([createColumn('x', Types.LONG)])
+      ).x
+    ).toBe(42)
+
+    expect(
+      decodeCompiledRow(
+        Buffer.from([0xff]),
+        compileRowDecoder([createColumn('x', Types.LONG)])
+      ).x
+    ).toBeNull()
+
+    expect(
+      decodeBinaryRow(
+        Buffer.from([0x00, 0x00, 0x00]),
+        [createColumn('d', Types.DATE)]
+      ).d
+    ).toBeNull()
+
+    expect(
+      decodeBinaryRow(
+        Buffer.concat([Buffer.from([0x00, 0x00]), Buffer.from([12, 1, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0])]),
+        [createColumn('t', Types.TIME)]
+      ).t
+    ).toBe('-01:02:03')
+
+    expect(
+      decodeCompiledRow(
+        Buffer.from([0x00]),
+        compileRowDecoder([createColumn('empty', Types.LONG)])
+      ).empty
+    ).toBe(0)
+
+    expect(
+      decodeBinaryRow(
+        Buffer.concat([
+          Buffer.from([0x00, 0x00]),
+          Buffer.from([200]),
+          Buffer.from([0x01, 0x02]),
+          Buffer.from([0x01, 0x00, 0x00, 0x00]),
+          Buffer.from([0xff, 0xff, 0xff, 0xff])
+        ]),
+        [
+          { ...createColumn('tu', Types.TINY), flags: FieldFlags.UNSIGNED },
+          { ...createColumn('su', Types.SHORT), flags: FieldFlags.UNSIGNED },
+          { ...createColumn('lu', Types.LONG), flags: FieldFlags.UNSIGNED },
+          createColumn('ls', Types.LONG)
+        ]
+      )
+    ).toEqual({ tu: 200, su: 0x0201, lu: 1, ls: -1 })
   })
 })
 

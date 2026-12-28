@@ -351,6 +351,26 @@ function compileCellReader(
     || t === Types.YEAR
   ) {
     return (row, payload, offset) => {
+      const len = payload[offset]
+      if (len === 0xfb) {
+        row[key] = null
+        return offset + 1
+      }
+      if (len < 0xfb) {
+        let i = offset + 1
+        const end = i + len
+        let negative = false
+        if (i < end && payload[i] === 45) {
+          negative = true
+          i++
+        }
+        let n = 0
+        while (i < end) {
+          n = n * 10 + (payload[i++] - 48)
+        }
+        row[key] = negative ? -n : n
+        return end
+      }
       const cell = readTextCell(payload, offset)
       row[key] = cell.value === null ? null : parseInt(cell.value, 10)
       return cell.next

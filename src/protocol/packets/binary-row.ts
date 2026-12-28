@@ -8,7 +8,6 @@ import {
   parseTimezoneOffset,
   precomputeColumnKeys,
   readLengthEncodedBytes,
-  setRowCell,
   type DecodeOptions
 } from './text-row'
 
@@ -185,74 +184,110 @@ export function readBinaryValue(
 }
 
 export type BinaryCellReader = (
+  row: Row,
   payload: Buffer,
   offset: number
-) => BinaryValueResult
+) => number
 
 export interface CompiledBinaryRowDecoder {
   keys: string[]
   readers: BinaryCellReader[]
+  nullByteOffsets: number[]
+  nullBitMasks: number[]
   nullBitmapSize: number
   rowsAsArray?: boolean
+  hasProtoKey?: boolean
 }
 
 function compileBinaryCellReader(
   col: ColumnInfo,
+  key: string,
   typeParsers: MysqlTypeParsers,
   decodeOptions: DecodeOptions
 ): BinaryCellReader {
   const t = col.columnType
   const unsigned = (col.flags & FieldFlags.UNSIGNED) !== 0
 
-  if (t === Types.NULL) return () => ({ value: null, bytesRead: 0 })
+  if (t === Types.NULL) {
+    return (row, _buf, offset) => {
+      row[key] = null
+      return offset
+    }
+  }
   if (t === Types.TINY) {
-    return (buf, offset) => ({
-      value: unsigned ? buf.readUInt8(offset) : buf.readInt8(offset),
-      bytesRead: 1
-    })
+    return unsigned
+      ? (row, buf, offset) => {
+          row[key] = buf.readUInt8(offset)
+          return offset + 1
+        }
+      : (row, buf, offset) => {
+          row[key] = buf.readInt8(offset)
+          return offset + 1
+        }
   }
   if (t === Types.SHORT || t === Types.YEAR) {
-    return (buf, offset) => ({
-      value: unsigned
-        ? buf.readUInt16LE(offset)
-        : buf.readInt16LE(offset),
-      bytesRead: 2
-    })
+    return unsigned
+      ? (row, buf, offset) => {
+          row[key] = buf.readUInt16LE(offset)
+          return offset + 2
+        }
+      : (row, buf, offset) => {
+          row[key] = buf.readInt16LE(offset)
+          return offset + 2
+        }
   }
   if (t === Types.LONG || t === Types.INT24) {
-    return (buf, offset) => ({
-      value: unsigned
-        ? buf.readUInt32LE(offset)
-        : buf.readInt32LE(offset),
-      bytesRead: 4
-    })
+    return unsigned
+      ? (row, buf, offset) => {
+          row[key] = buf.readUInt32LE(offset)
+          return offset + 4
+        }
+      : (row, buf, offset) => {
+          row[key] = buf.readInt32LE(offset)
+          return offset + 4
+        }
   }
   if (t === Types.LONGLONG) {
     const mode = decodeOptions.bigintMode
-    return (buf, offset) => ({
-      value: castBigIntValue(
+    return (row, buf, offset) => {
+      row[key] = castBigIntValue(
         unsigned ? buf.readBigUInt64LE(offset) : buf.readBigInt64LE(offset),
         mode
-      ),
-      bytesRead: 8
-    })
+      )
+      return offset + 8
+    }
   }
   if (t === Types.FLOAT) {
-    return (buf, offset) => ({
-      value: float32Shortest(buf.readFloatLE(offset)),
-      bytesRead: 4
-    })
+    return (row, buf, offset) => {
+      row[key] = float32Shortest(buf.readFloatLE(offset))
+      return offset + 4
+    }
   }
   if (t === Types.DOUBLE) {
-    return (buf, offset) => ({ value: buf.readDoubleLE(offset), bytesRead: 8 })
+    return (row, buf, offset) => {
+      row[key] = buf.readDoubleLE(offset)
+      return offset + 8
+    }
   }
   if (t === Types.DATE || t === Types.DATETIME || t === Types.TIMESTAMP) {
-    return (buf, offset) => readBinaryDateTime(buf, offset, decodeOptions)
+    return (row, buf, offset) => {
+      const { value, bytesRead } = readBinaryDateTime(buf, offset, decodeOptions)
+      row[key] = value
+      return offset + bytesRead
+    }
   }
   if (t === Types.TIME) {
-    return (buf, offset) => readBinaryTime(buf, offset)
+    return (row, buf, offset) => {
+      const { value, bytesRead } = readBinaryTime(buf, offset)
+      row[key] = value
+      return offset + bytesRead
+    }
   }
-  return (buf, offset) => readBinaryValue(buf, offset, col, typeParsers, decodeOptions)
+  return (row, buf, offset) => {
+    const { value, bytesRead } = readBinaryValue(buf, offset, col, typeParsers, decodeOptions)
+    row[key] = value
+    return offset + bytesRead
+  }
 }
 
 export function compileBinaryRowDecoder(
@@ -260,14 +295,28 @@ export function compileBinaryRowDecoder(
   typeParsers: MysqlTypeParsers = {},
   decodeOptions: DecodeOptions = {}
 ): CompiledBinaryRowDecoder {
+  const keys = decodeOptions.rowsAsArray
+    ? columns.map((_, i) => String(i))
+    : precomputeColumnKeys(columns)
+  const hasProtoKey = !decodeOptions.rowsAsArray && keys.includes('__proto__')
+  const nullByteOffsets = new Array<number>(columns.length)
+  const nullBitMasks = new Array<number>(columns.length)
+  const readers = new Array<BinaryCellReader>(columns.length)
+
+  for (let i = 0; i < columns.length; i++) {
+    nullByteOffsets[i] = 1 + ((i + 2) >> 3)
+    nullBitMasks[i] = 1 << ((i + 2) & 7)
+    readers[i] = compileBinaryCellReader(columns[i], keys[i], typeParsers, decodeOptions)
+  }
+
   return {
-    keys: decodeOptions.rowsAsArray
-      ? columns.map((_, i) => String(i))
-      : precomputeColumnKeys(columns),
-    readers: columns.map((col) =>
-      compileBinaryCellReader(col, typeParsers, decodeOptions)),
+    keys,
+    readers,
+    nullByteOffsets,
+    nullBitMasks,
     nullBitmapSize: Math.ceil((columns.length + 2) / 8),
-    rowsAsArray: decodeOptions.rowsAsArray
+    rowsAsArray: decodeOptions.rowsAsArray,
+    hasProtoKey
   }
 }
 
@@ -275,24 +324,20 @@ export function decodeCompiledBinaryRow(
   payload: Buffer,
   decoder: CompiledBinaryRowDecoder
 ): Row {
-  const row: Row = decoder.rowsAsArray ? ([] as unknown as Row) : {}
-  let offset = 1
-  const nullBitmap = payload.subarray(offset, offset + decoder.nullBitmapSize)
-  offset += decoder.nullBitmapSize
-  const { keys, readers } = decoder
+  const row: Row = decoder.rowsAsArray
+    ? ([] as unknown as Row)
+    : decoder.hasProtoKey
+      ? (Object.create(null) as Row)
+      : {}
+  let offset = 1 + decoder.nullBitmapSize
+  const { keys, readers, nullByteOffsets, nullBitMasks } = decoder
 
   for (let i = 0; i < readers.length; i++) {
-    const byteIndex = Math.floor((i + 2) / 8)
-    const bitIndex = (i + 2) % 8
-
-    if (nullBitmap[byteIndex] & (1 << bitIndex)) {
-      setRowCell(row, keys[i], null)
+    if (payload[nullByteOffsets[i]] & nullBitMasks[i]) {
+      row[keys[i]] = null
       continue
     }
-
-    const { value, bytesRead } = readers[i](payload, offset)
-    setRowCell(row, keys[i], value)
-    offset += bytesRead
+    offset = readers[i](row, payload, offset)
   }
 
   return row
