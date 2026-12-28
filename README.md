@@ -358,7 +358,7 @@ await Promise.all([sql`select 1`, sql`select 1`])
 
 `max` controls the upper bound of concurrently active pooled connections.
 
-By default, connections returned to the pool are handed back without a server round trip, keeping prepared statement caches warm across borrows (see [Benchmarks](#benchmarks)). Set `resetOnRelease: true` to send `COM_RESET_CONNECTION` on every release instead, guaranteeing that session state never leaks between consumers at the cost of one extra round trip per release.
+By default, clean connections returned to the pool are handed back without a server round trip, keeping prepared statement caches warm across borrows (see [Benchmarks](#benchmarks)). Connections returned with an open transaction or altered session state (`SET`, `USE`, etc.) are automatically reset with `COM_RESET_CONNECTION` (or destroyed if the reset fails) so session state cannot leak between consumers. Set `resetOnRelease: true` to send `COM_RESET_CONNECTION` on every release instead.
 
 ### Prepared statements
 
@@ -446,7 +446,7 @@ sql.on('error', console.error)
 
 ## Teardown / Cleanup
 
-To ensure proper teardown on shutdown, call `await sql.end()`.
+To ensure proper teardown on shutdown, call `await sql.end()`. It waits for active queries to finish (draining the pool) before sending `COM_QUIT` to idle connections, with a configurable timeout (`endTimeout`).
 
 ```js
 await sql.end()
