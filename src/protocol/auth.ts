@@ -23,7 +23,7 @@ export function scrambleNativePassword(
 
 /** Encrypt a caching_sha2 password for RSA key exchange: XOR the
  * NUL-terminated password with the scramble, then RSA-encrypt it with
- * the server public key (PKCS#1 v1.5), as MySQL expects. */
+ * the server public key (OAEP, as MySQL 8+ expects). */
 export function encryptCachingSha2Password(
   password: string,
   scramble: Buffer,
@@ -32,7 +32,7 @@ export function encryptCachingSha2Password(
   if (!password) return Buffer.from([0])
   const plain = xor(Buffer.from(password + '\0', 'utf8'), scramble)
   return publicEncrypt(
-    { key: publicKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
+    { key: publicKey, padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING },
     plain
   )
 }

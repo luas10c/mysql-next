@@ -226,4 +226,55 @@ describe('mysql integration', () => {
     },
     60_000
   )
+
+  it('connects over TLS and rejects untrusted self-signed certificates by default', async () => {
+    const tlsSql = mysql(databaseUrl, {
+      max: 1,
+      ssl: { rejectUnauthorized: false }
+    })
+
+    try {
+      const rows = await tlsSql<{ Value: string }[]>`
+        SHOW STATUS LIKE 'Ssl_cipher'
+      `
+      expect(rows[0]?.Value).toBeTruthy()
+    }
+    finally {
+      await tlsSql.end()
+    }
+
+    const strictTlsSql = mysql(databaseUrl, { max: 1, ssl: true })
+    try {
+      await expect(strictTlsSql`SELECT 1`).rejects.toThrow()
+    }
+    finally {
+      await strictTlsSql.end().catch(() => undefined)
+    }
+  })
+
+  it('authenticates with caching_sha2_password over plain TCP on a cold cache', async () => {
+    const user = `sha2_${Date.now().toString(36)}`
+    const pass = 'ColdCache#2026'
+    const adminUrl = new URL(databaseUrl)
+    const targetDb = decodeURIComponent(adminUrl.pathname.replace(/^\//, ''))
+
+    await sql`${sql.unsafe(`DROP USER IF EXISTS '${user}'@'%'`)}`
+    await sql`${sql.unsafe(`CREATE USER '${user}'@'%' IDENTIFIED WITH caching_sha2_password BY '${pass}'`)}`
+    await sql`${sql.unsafe(`GRANT SELECT ON \`${targetDb}\`.* TO '${user}'@'%'`)}`
+    await sql`${sql.unsafe('FLUSH PRIVILEGES')}`
+
+    const coldUrl = new URL(databaseUrl)
+    coldUrl.username = user
+    coldUrl.password = pass
+
+    const coldSql = mysql(coldUrl.toString(), { max: 1, ssl: false })
+    try {
+      const rows = await coldSql<{ value: number }[]>`SELECT 1 AS value`
+      expect(rows[0]?.value).toBe(1)
+    }
+    finally {
+      await coldSql.end().catch(() => undefined)
+      await sql`${sql.unsafe(`DROP USER IF EXISTS '${user}'@'%'`)}`
+    }
+  })
 })

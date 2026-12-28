@@ -603,7 +603,7 @@ describe('Connection runtime helpers', () => {
       const sent = (cacheConn._sendPacket as jest.Mock).mock.calls[0][0] as Buffer
       expect(sent.length).toBe(256)
       const plain = privateDecrypt(
-        { key: privateKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
+        { key: privateKey, padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING },
         sent
       )
       const scramble = Buffer.from('12345678901234567890')
