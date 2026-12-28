@@ -144,7 +144,6 @@ describe('decodeTextRow', () => {
       message: ''
     })
 
-    // B10 regression: lastInsertId above MAX_SAFE_INTEGER stays exact.
     const bigOk = Buffer.alloc(1 + 1 + 9 + 2 + 2)
     bigOk[0] = 0x00
     bigOk[1] = 0x01

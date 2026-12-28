@@ -14,8 +14,6 @@ export interface DecodeOptions {
   rowsAsArray?: boolean
 }
 
-/** Assign a cell without invoking setters, so a column literally named
- * `__proto__` becomes an own property instead of mutating the prototype. */
 export function setRowCell(
   row: Record<string, unknown>,
   key: string,
@@ -68,8 +66,6 @@ const STRING_COLUMN_TYPES = new Set<number>([
   Types.VARCHAR
 ])
 
-/** Binary columns (blob/bit/geometry, or string types with charset 63) must
- * never be decoded as UTF-8 text; their raw bytes are returned as Buffer. */
 export function isBinaryColumn(col: ColumnInfo): boolean {
   if (BINARY_COLUMN_TYPES.has(col.columnType)) return true
   return col.charsetNr === 63 && STRING_COLUMN_TYPES.has(col.columnType)
@@ -126,8 +122,6 @@ function parseMysqlDate(raw: string, timezone?: string): Date {
   const minutes = Number(timeParts[1] ?? 0)
   const sec = Number(timeParts[2] ?? 0)
   const seconds = Math.floor(sec)
-  // Truncate (never round) fractional seconds in both protocols, so
-  // 10:00:00.999999 stays in the same second.
   const milliseconds = Math.floor((sec - seconds) * 1000)
 
   if (offset === null) {
@@ -469,8 +463,6 @@ export function decodeCompiledRow(
   payload: Buffer,
   decoder: CompiledRowDecoder
 ): Row {
-  // Use a null-prototype row only when a column is literally named
-  // "__proto__" (B17), keeping the V8 fast path ({}) for normal queries.
   const row: Row = decoder.rowsAsArray
     ? ([] as unknown as Row)
     : decoder.hasProtoKey

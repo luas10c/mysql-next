@@ -59,7 +59,6 @@ describe('Commands module', () => {
     expect(() => buildValuesBuffer([NaN])).toThrow(
       'Non-finite numbers cannot be used in SQL'
     )
-    // B11 regression: unsafe integers and huge numbers go as DOUBLE.
     expect(getMysqlType(Number.MAX_SAFE_INTEGER + 1)).toBe(Types.DOUBLE)
     expect(getMysqlType(1e300)).toBe(Types.DOUBLE)
     expect(getMysqlType(2 ** 53)).toBe(Types.DOUBLE)
@@ -124,7 +123,6 @@ describe('Commands module', () => {
     expect(inferCommand('SELECT * FROM users')).toBe('SELECT')
     expect(inferCommand('  INSERT INTO users...')).toBe('INSERT')
     expect(inferCommand('   ')).toBe('UNKNOWN')
-    // B19 regression: leading comments are skipped.
     expect(inferCommand('/* comment */ SELECT 1')).toBe('SELECT')
     expect(inferCommand('-- note\nUPDATE t SET a = 1')).toBe('UPDATE')
     expect(inferCommand('# note\nDELETE FROM t')).toBe('DELETE')

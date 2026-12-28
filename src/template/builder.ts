@@ -27,7 +27,6 @@ export class SqlIdentifier implements ISqlIdentifier {
   readonly name: string
 
   constructor(raw: string) {
-    // Reject (never silently sanitize) identifiers containing quote characters.
     if (raw.includes('`')) {
       throw new Error(`Unsafe SQL identifier: ${raw}`)
     }
@@ -114,9 +113,6 @@ export function buildQuery(
         text += val.name
       }
       else if (Array.isArray(val)) {
-        // Security: never expand a bare array into IN (...). Unvalidated
-        // input (e.g. decoded JSON) could otherwise smuggle extra
-        // comparison guesses into a single-value placeholder.
         throw new TypeError(
           'Array values are not accepted as a single parameter; '
           + 'wrap explicit lists with sql([...]) to expand them'

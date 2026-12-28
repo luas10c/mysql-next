@@ -28,10 +28,6 @@ export function formatDateTime(value: Date): string {
 
 export type EscapableValue = SqlPrimitive
 
-// Quote/backslash escaping that stays safe even under
-// sql_mode=NO_BACKSLASH_ESCAPES: doubling the quote is recognized in
-// both modes, and doubling backslashes can never break out of the
-// literal (it only changes the stored value under that mode).
 const ESCAPE_RE = /\\|'/g
 
 export function escapeValue(val: EscapableValue): string {

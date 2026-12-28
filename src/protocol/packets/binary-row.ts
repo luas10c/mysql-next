@@ -16,8 +16,6 @@ function pad(value: number, width: number): string {
   return String(value).padStart(width, '0')
 }
 
-/** Shortest decimal that round-trips to the same float32, matching the
- * text protocol instead of leaking 1.100000023841858 for 1.1. */
 export function float32Shortest(value: number): number {
   if (!Number.isFinite(value) || value === 0) return value
   for (let precision = 1; precision <= 9; precision++) {
@@ -50,7 +48,6 @@ function readBinaryDateTime(
   const minutes = length >= 7 ? buf.readUInt8(offset + 6) : 0
   const seconds = length >= 7 ? buf.readUInt8(offset + 7) : 0
   const micros = length === 11 ? buf.readUInt32LE(offset + 8) : 0
-  // Truncate microseconds to milliseconds, like the text protocol.
   const milliseconds = Math.floor(micros / 1000)
 
   if (decodeOptions.dateStrings) {

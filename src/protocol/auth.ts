@@ -21,9 +21,6 @@ export function scrambleNativePassword(
   return xor(stage1, stage3)
 }
 
-/** Encrypt a caching_sha2 password for RSA key exchange: XOR the
- * NUL-terminated password with the scramble, then RSA-encrypt it with
- * the server public key (OAEP, as MySQL 8+ expects). */
 export function encryptCachingSha2Password(
   password: string,
   scramble: Buffer,

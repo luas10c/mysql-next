@@ -254,14 +254,12 @@ describe('Pool release lifecycle', () => {
           created++
           const conn = asTestConnection(createFakeConnection())
           releaseCreate = () => resolve(conn)
-          // resolve each pending creation on next tick of the test
           setTimeout(() => resolve(conn), 1)
         })
     ) as unknown as PoolInternals['_createConnection']
     const a = pool.acquire()
     const b = pool.acquire()
     const c = pool.acquire().catch((e: Error) => e)
-    // Third acquire must wait instead of creating a third connection.
     await new Promise((r) => setTimeout(r, 10))
     expect(created).toBe(2)
     expect(pool.waitingCount).toBe(1)

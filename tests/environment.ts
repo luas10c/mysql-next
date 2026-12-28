@@ -73,7 +73,6 @@ export default class JestEnvironment extends NodeEnvironment {
       return
     }
 
-    // Never run against (or drop) the database named in DATABASE_URL.
     this._originalDatabaseUrl = databaseUrl
     this._tempDatabase = tempDatabase
     this._adminUrl = adminUrl
@@ -108,7 +107,7 @@ export default class JestEnvironment extends NodeEnvironment {
         })
       }
       catch {
-        // ignore teardown errors
+        // ignore
       }
     }
 

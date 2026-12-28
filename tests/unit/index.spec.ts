@@ -181,13 +181,10 @@ describe('index api', () => {
     const nestedResult = await sql.begin(async (tx) =>
       tx.begin(async (inner) => inner`SELECT 1 AS ok`))
     expect(nestedResult).toEqual([{ ok: true }])
-    // C6 regression: nested begin must use a savepoint, not START TRANSACTION.
     const sentSql = (connection.query as unknown as {
       mock: { calls: string[][] }
     }).mock.calls.map((c) => c[0])
     expect(sentSql).toContain('SAVEPOINT sp_nested_1_0')
-    // One START per top-level begin (txResult + nested outer); the nested
-    // begin itself must not add another one.
     expect(sentSql.filter((s) => s === 'START TRANSACTION').length).toBe(2)
 
     const tx = await sql.begin()
@@ -198,7 +195,6 @@ describe('index api', () => {
     await tx.ping()
     await tx.commit()
     expect(release).toHaveBeenCalled()
-    // C3 regression: a finished transaction handle must reject queries.
     await expect(tx`SELECT 1`).rejects.toThrow(
       'Transaction already committed or rolled back'
     )
@@ -212,7 +208,6 @@ describe('index api', () => {
     reserved.end()
     reserved.release()
     expect(release.mock.calls.length).toBe(releasesAfterFirst)
-    // C3 regression: a released handle must reject queries.
     await expect(reserved`SELECT 1`).rejects.toThrow(
       'Connection handle already released'
     )

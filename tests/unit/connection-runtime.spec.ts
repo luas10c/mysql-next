@@ -585,8 +585,6 @@ describe('Connection runtime helpers', () => {
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x03]))
     expect(cacheConn._current!.state).toBe('auth_response')
     cacheConn._handleAuthResponse(packet(0, [0x01, 0x04]))
-    // B1 regression: insecure channel requests the RSA public key (byte 2)
-    // instead of failing authentication outright.
     expect(cacheConn._sendPacket).toHaveBeenCalledWith(Buffer.from([2]))
     expect(cacheConn._current!.state).toBe('caching_sha2_rsa_key')
     expect(cacheReject).not.toHaveBeenCalled()
@@ -615,7 +613,6 @@ describe('Connection runtime helpers', () => {
       void pem
     }
 
-    // Unix sockets count as secure channels for caching_sha2.
     const unixCacheConn = new Connection({
       password: 'secret',
       socketPath: '/tmp/mysql.sock'
@@ -740,7 +737,6 @@ describe('Connection runtime helpers', () => {
     connection._current!.handler!(
       packet(2, [0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF) has a 0xfe header.
     connection._current!.handler!(
       packet(3, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
@@ -960,8 +956,6 @@ describe('Connection runtime helpers', () => {
     colOkConn._current!.handler!(packet(0, [1]))
     colOkConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
     colOkConn._current!.handler!(packet(2, [1, 49]))
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF) has a 0xfe header:
-    // [0xfe][affected_rows=0][insert_id=0][status=0x0002][warnings=0]
     colOkConn._current!.handler!(
       packet(3, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
@@ -996,7 +990,6 @@ describe('Connection runtime helpers', () => {
     )
     colStateConn._current!.handler!(packet(0, [1]))
     colStateConn._current!.handler!(packet(1, columnDef(Types.LONG, 'a')))
-    // End-of-rows OK packet (CLIENT_DEPRECATE_EOF), 0xfe header shape.
     colStateConn._current!.handler!(
       packet(2, [0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
     )
@@ -1306,7 +1299,6 @@ describe('Connection runtime helpers', () => {
     expect(payload[12]).toBe(Types.LONGLONG)
     expect(payload.readBigInt64LE(14)).toBe(BigInt(2 ** 40))
 
-    // B11 regression: unsafe integers are sent as DOUBLE, not rejected.
     connection._executeStmt(
       'SELECT ?',
       { id: 1, cached: true },
@@ -1381,9 +1373,7 @@ describe('Connection runtime helpers', () => {
     conn._current!.handler!(packet(0, [2]))
     conn._current!.handler!(packet(1, columnDef(Types.LONG, 'user_id')))
     conn._current!.handler!(packet(2, columnDef(Types.TINY, 'likes')))
-    // Binary row (10, 5): [hdr=0][null-bitmap=0][int32=10][tiny=5]
     conn._current!.handler!(packet(3, [0, 0, 10, 0, 0, 0, 5]))
-    // Binary row (0, 0) -- 7 bytes starting 00 00 00; old code ended here.
     conn._current!.handler!(packet(4, [0, 0, 0, 0, 0, 0, 0]))
     conn._current!.handler!(packet(5, [0, 0, 11, 0, 0, 0, 7]))
     expect(resolve).not.toHaveBeenCalled()
@@ -1548,7 +1538,6 @@ describe('Connection runtime helpers', () => {
       expect.objectContaining({ message: expect.stringContaining('got 2') })
     )
 
-    // Early break in queryStream destroys the connection
     const streamConn = new Connection({}) as unknown as ConnTestDouble & {
       destroy: jest.Mock
       _connected: boolean
@@ -1578,7 +1567,6 @@ describe('Connection runtime helpers', () => {
     }
     expect(streamConn.destroy).toHaveBeenCalled()
 
-    // Error event metadata with code and sqlState + SET marks sessionAltered
     const eventConn = new Connection({}) as unknown as ConnTestDouble & {
       _connected: boolean
       _executeTextQuery: jest.Mock
@@ -1627,33 +1615,30 @@ describe('Connection runtime helpers', () => {
     expect(reject).toHaveBeenCalled()
     expect(conn._socket.destroy).toHaveBeenCalled()
 
-    // Missing version null terminator
     const noNullVersion = Buffer.alloc(40, 0x41)
     noNullVersion[0] = 0x0a
     expect(() => conn._handleHandshakePacket(packet(0, noNullVersion))).toThrow(
       'Malformed handshake packet'
     )
 
-    // Short scramble2 length
     const shortScramble = Buffer.concat([
       Buffer.from([0x0a]),
       Buffer.from('8.0.0\0', 'ascii'),
-      Buffer.alloc(4), // connId
-      Buffer.alloc(8), // scramble1
-      Buffer.from([0x00]), // filler
-      Buffer.from([0x00, 0x00]), // capLow
-      Buffer.from([0x21]), // charset
-      Buffer.from([0x02, 0x00]), // status
-      Buffer.from([0x00, 0x00]), // capHigh
-      Buffer.from([0x20]), // authPluginDataLen = 32 -> scramble2Len = 24
-      Buffer.alloc(10), // reserved
-      Buffer.alloc(2) // too short
+      Buffer.alloc(4),
+      Buffer.alloc(8),
+      Buffer.from([0x00]),
+      Buffer.from([0x00, 0x00]),
+      Buffer.from([0x21]),
+      Buffer.from([0x02, 0x00]),
+      Buffer.from([0x00, 0x00]),
+      Buffer.from([0x20]),
+      Buffer.alloc(10),
+      Buffer.alloc(2)
     ])
     expect(() => conn._handleHandshakePacket(packet(0, shortScramble))).toThrow(
       'Malformed handshake packet'
     )
 
-    // Auth switch with caching_sha2_password
     conn._sendPacket = jest.fn()
     conn._current = { state: 'auth', resolve: jest.fn(), reject: jest.fn() }
     conn._handleAuthSwitchRequest(
@@ -1668,13 +1653,11 @@ describe('Connection runtime helpers', () => {
     )
     expect(conn._sendPacket).toHaveBeenCalled()
 
-    // Packet dispatch for auth_switch and caching_sha2_extra
     conn._current = { state: 'auth_switch', resolve: jest.fn(), reject: jest.fn() }
     conn._handlePacket(packet(0, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
     conn._current = { state: 'caching_sha2_extra', resolve: jest.fn(), reject: jest.fn() }
     conn._handlePacket(packet(0, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
 
-    // _readQueryResult: ERR in field_count and ERR in rows
     conn._finishCurrent = jest.fn()
     const fieldErrReject = jest.fn()
     conn._current = { resolve: jest.fn(), reject: fieldErrReject }
@@ -1687,14 +1670,13 @@ describe('Connection runtime helpers', () => {
     const rowErrReject = jest.fn()
     conn._current = { resolve: jest.fn(), reject: rowErrReject }
     conn._readQueryResult('SELECT 1', jest.fn(), rowErrReject, false)
-    conn._current?.handler?.(packet(0, [0x01])) // 1 column
-    conn._current?.handler?.(packet(1, [0xfe, 0x00, 0x00, 0x02, 0x00])) // EOF -> rows
+    conn._current?.handler?.(packet(0, [0x01]))
+    conn._current?.handler?.(packet(1, [0xfe, 0x00, 0x00, 0x02, 0x00]))
     conn._current?.handler?.(
       packet(2, [0xff, 0x15, 0x04, 0x23, 0x34, 0x32, 0x30, 0x30, 0x30])
     )
     expect(rowErrReject).toHaveBeenCalled()
 
-    // _readQueryResult: binary EOF in columns, OK in field_count, and multiple results
     const binResolve = jest.fn()
     conn._current = { resolve: binResolve, reject: jest.fn() }
     conn._readQueryResult('SELECT 1', binResolve, jest.fn(), true)
@@ -1703,14 +1685,12 @@ describe('Connection runtime helpers', () => {
     conn._current?.handler?.(packet(2, [0xfe, 0x00, 0x00, 0x02, 0x00]))
     expect(binResolve).toHaveBeenCalled()
 
-    // _readQueryResult: missing EOF/column path triggers compileRowDecoder
     const okResolve = jest.fn()
     conn._current = { resolve: okResolve, reject: jest.fn() }
     conn._readQueryResult('SELECT 1', okResolve, jest.fn(), false)
     conn._current?.handler?.(packet(0, [0x00, 0x01, 0x02, 0x02, 0x00, 0x00, 0x00]))
     expect(okResolve).toHaveBeenCalled()
 
-    // _handleHandshakePacket: CLIENT_PLUGIN_AUTH with missing plugin null terminator
     const withPluginFlag = Buffer.concat([
       Buffer.from([0x0a]),
       Buffer.from('8.0.0\0', 'ascii'),
@@ -1720,16 +1700,15 @@ describe('Connection runtime helpers', () => {
       Buffer.from([0x00, 0x00]),
       Buffer.from([0x21]),
       Buffer.from([0x02, 0x00]),
-      Buffer.from([0x08, 0x00]), // CLIENT_PLUGIN_AUTH (1 << 19)
-      Buffer.alloc(1), // authPluginDataLen
-      Buffer.alloc(10), // reserved
-      Buffer.alloc(13, 0x61) // no trailing NUL
+      Buffer.from([0x08, 0x00]),
+      Buffer.alloc(1),
+      Buffer.alloc(10),
+      Buffer.alloc(13, 0x61)
     ])
     expect(() => conn._handleHandshakePacket(packet(0, withPluginFlag))).toThrow(
       'Malformed handshake packet'
     )
 
-    // _handleCachingSha2RsaKey: error path from encryptCachingSha2Password
     const rsaErrReject = jest.fn()
     const rsaConn2 = new Connection({}) as unknown as ConnTestDouble & {
       _sendPacket: jest.Mock
@@ -1748,7 +1727,6 @@ describe('Connection runtime helpers', () => {
       'Unsupported MySQL auth plugin'
     )
 
-    // _prepareStatement: 0/0, param_defs EOF, col_defs EOF, and ERR response
     const prepPromise1 = rsaConn2._prepareStatement('SELECT 1', false)
     rsaConn2._current?.handler?.(
       packet(0, [0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -1775,7 +1753,6 @@ describe('Connection runtime helpers', () => {
     )
     await expect(prepErr).rejects.toThrow()
 
-    // _prepareStatement: param_defs EOF transitioning into col_defs
     const prepPromise4 = rsaConn2._prepareStatement('SELECT ? AS x', false)
     rsaConn2._current?.handler?.(
       packet(0, [0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
@@ -1784,7 +1761,6 @@ describe('Connection runtime helpers', () => {
     rsaConn2._current?.handler?.(packet(2, [0xfe, 0x00, 0x00, 0x02, 0x00]))
     await expect(prepPromise4).resolves.toMatchObject({ id: 4 })
 
-    // _handleAuthResponse: ERR packet
     const authReject = jest.fn()
     conn._current = { state: 'auth_response', resolve: jest.fn(), reject: authReject }
     conn._handlePacket(
@@ -1792,18 +1768,14 @@ describe('Connection runtime helpers', () => {
     )
     expect(authReject).toHaveBeenCalled()
 
-    // _readQueryResult: OK packet with SERVER_MORE_RESULTS_EXISTS (multi-result)
     const multiResolve = jest.fn()
     conn._current = { resolve: multiResolve, reject: jest.fn() }
     conn._readQueryResult('CALL p()', multiResolve, jest.fn(), false)
-    // First OK with SERVER_MORE_RESULTS_EXISTS (0x0008)
     conn._current?.handler?.(packet(0, [0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00]))
-    // Second OK final
     conn._current?.handler?.(packet(1, [0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]))
     expect(multiResolve).toHaveBeenCalled()
     expect((multiResolve.mock.calls[0][0] as { results: unknown[] }).results).toHaveLength(2)
 
-    // _readQueryResult: non-EOF packet in columns with fieldCount 0 uses decodeColumnDefinition
     const errInRows = new Connection({}) as unknown as ConnTestDouble & {
       _connected: boolean
       _sendPacket: jest.Mock
@@ -1823,7 +1795,6 @@ describe('Connection runtime helpers', () => {
       }
     }).rejects.toThrow('stream boom')
 
-    // query with plain Error (no code/sqlState) and listener attached
     const plainErrConn = new Connection({}) as unknown as ConnTestDouble & {
       _connected: boolean
       _executeTextQuery: jest.Mock

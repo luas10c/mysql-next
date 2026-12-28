@@ -61,7 +61,6 @@ export function getMysqlType(val: SqlPrimitive): number {
   if (typeof val === 'number' && Number.isInteger(val) && Number.isSafeInteger(val)) {
     return val >= -0x80000000 && val <= 0x7fffffff ? Types.LONG : Types.LONGLONG
   }
-  // Non-integers and integers beyond the safe range go as DOUBLE.
   if (typeof val === 'number') return Types.DOUBLE
   if (typeof val === 'bigint') {
     if (val < INT64_MIN || val > UINT64_MAX) {
@@ -72,7 +71,6 @@ export function getMysqlType(val: SqlPrimitive): number {
   if (val instanceof Date) return Types.DATETIME
   if (Buffer.isBuffer(val)) return Types.BLOB
   if (typeof val === 'string') return Types.VAR_STRING
-  // Fail loudly instead of silently serializing "[object Object]"/"1,2".
   throw new TypeError(`Unsupported parameter type: ${typeof val}`)
 }
 
@@ -80,7 +78,6 @@ export function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
   const buf = Buffer.alloc(values.length * 2)
   values.forEach((v, i) => {
     buf.writeUInt8(getMysqlType(v), i * 2)
-    // Second byte is the unsigned flag: set it for bigints above int64.
     buf.writeUInt8(
       typeof v === 'bigint' && v > INT64_MAX ? 0x80 : 0,
       i * 2 + 1
@@ -144,8 +141,6 @@ export function buildExecutePayload(
   stmtId: number,
   values: SqlPrimitive[]
 ): Buffer {
-  // Assemble header, null bitmap, types and values in a single buffer
-  // instead of concatenating (and copying) each part separately.
   const writer = new BufferWriter()
   writer.writeUInt8(0x17) // COM_STMT_EXECUTE
   writer.writeUInt32LE(stmtId)

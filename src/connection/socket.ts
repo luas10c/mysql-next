@@ -31,7 +31,6 @@ export function createNetSocket(options: SocketOptions): AnySocket {
 export function createTlsSocket(
   options: TlsConnectionOptions & { socket: AnySocket, host: string }
 ): TLSSocket {
-  // Namespace access (not a destructured binding) keeps this mockable in tests.
   return tls.connect(options)
 }
 
@@ -47,7 +46,6 @@ export function upgradeSocketToTls(
       ...options,
       socket,
       host,
-      // SNI must be a DNS name; sending an IP triggers DEP0123.
       servername: options.servername ?? (isIP(host) ? undefined : host)
     })
 

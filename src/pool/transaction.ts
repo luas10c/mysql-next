@@ -14,7 +14,7 @@ function destroyConnection(connection: Connection): void {
     connection.destroy?.()
   }
   catch {
-    // ignore: the connection is already unusable
+    // ignore
   }
 }
 
@@ -36,8 +36,6 @@ export async function withTransaction<T>(
       await connection.query('ROLLBACK')
     }
     catch {
-      // The session state is unknown after a failed rollback; the
-      // connection must not return to the pool.
       destroyConnection(connection)
     }
     throw err

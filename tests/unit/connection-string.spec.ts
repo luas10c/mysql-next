@@ -21,7 +21,6 @@ describe('connection-string utils', () => {
     expect(parsed.max).toBe(20)
     expect(parsed.idleTimeout).toBe(60000)
     expect(parsed.acquireTimeout).toBe(15000)
-    // S4 regression: ssl=false wins; rejectUnauthorized must not enable TLS.
     expect(parsed.ssl).toBe(false)
   })
 

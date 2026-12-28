@@ -13,8 +13,6 @@ const KNOWN_PARAMS = new Set([
   'rejectUnauthorized'
 ])
 
-// Numeric params must be valid non-negative integers; anything else is
-// rejected rather than silently dropped or turned into NaN.
 function readIntParam(
   params: URLSearchParams,
   name: string
@@ -54,7 +52,6 @@ export function parseConnectionString(url: string): PoolOptions {
     parsed = new URL(url)
   }
   catch {
-    // Never attach the raw URL (it may contain the password) to the error.
     throw new Error('Invalid connection string')
   }
 
@@ -73,8 +70,6 @@ export function parseConnectionString(url: string): PoolOptions {
   const options: PoolOptions = {}
 
   if (parsed.hostname) {
-    // URL keeps IPv6 hosts without brackets, but strip defensively so a
-    // bracketed literal can never reach DNS as-is.
     options.host = safeDecode(parsed.hostname).replace(/^\[(.*)\]$/, '$1')
   }
   if (parsed.port) options.port = parseInt(parsed.port, 10)

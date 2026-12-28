@@ -592,9 +592,6 @@ export class Connection extends EventEmitter {
       }
       else if (payload[1] === 0x04) {
         const password = this._resolvedPassword ?? ''
-        // TLS and Unix sockets are secure channels: send the password
-        // directly. Otherwise request the server RSA public key (single
-        // byte 0x02) and encrypt the password with it.
         if (this._secure || this.options.socketPath) {
           this._current = {
             state: 'caching_sha2_extra',
@@ -835,9 +832,6 @@ export class Connection extends EventEmitter {
     })
   }
 
-  /** Stream result rows one by one instead of buffering them all.
-   * Breaking out of the iteration destroys the connection, because the
-   * remaining result packets would desynchronize it. */
   async* queryStream(
     sql: string,
     values: SqlPrimitive[] = []
@@ -932,8 +926,6 @@ export class Connection extends EventEmitter {
     this._readQueryResult(sql, resolve, reject, false)
   }
 
-  /** prepare:false path: inline escaped values into a text query instead
-   * of round-tripping PREPARE/EXECUTE/CLOSE for every query. */
   private _executeInlineQuery(
     sql: string,
     values: SqlPrimitive[],
@@ -1140,7 +1132,6 @@ export class Connection extends EventEmitter {
       fieldCount = 0
     }
 
-    // Returns true when the query is fully done (resolve already called).
     const finishResult = (result: QueryResult, statusFlags: number): boolean => {
       this._inTransaction
         = (statusFlags & ServerStatus.SERVER_STATUS_IN_TRANS) !== 0
@@ -1210,16 +1201,10 @@ export class Connection extends EventEmitter {
       }
 
       if (state === 'rows') {
-        // With CLIENT_DEPRECATE_EOF the terminator is an OK packet with a
-        // 0xfe header. A row whose first column is an empty/short value can
-        // also start with bytes like 00 00 00, so never treat 0x00-prefixed
-        // payloads as terminators; only 0xfe (< max packet size) ends rows.
         const isTerminator
           = payload[0] === 0xfe && payload.length < 0xffffff
 
         if (isTerminator) {
-          // Parse status flags of the terminating OK packet, when present:
-          // [0xfe][affected lenenc][lastInsertId lenenc][status:2][warnings:2]
           let statusFlags = 0
           try {
             let off = 1
@@ -1310,8 +1295,6 @@ export class Connection extends EventEmitter {
     this._invalidatePreparedStatements()
     this._rejectPending(err)
 
-    // Destroy the socket so the pool can never hand this connection out
-    // again; the 'close' handler then removes it from pool bookkeeping.
     const socket = this._socket
     if (socket && !socket.destroyed) {
       socket.destroy()

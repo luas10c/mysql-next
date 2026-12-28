@@ -170,8 +170,6 @@ function createBoundSql(
         return Promise.reject(err)
       }
       if (state.txDepth > 0) {
-        // Nested begin: a second START TRANSACTION would silently commit
-        // the outer transaction, so use a savepoint instead.
         const name = `nested_${state.txDepth}_${state.savepointCounter++}`
         return withSavepoint(conn, name, async () => {
           state.txDepth++

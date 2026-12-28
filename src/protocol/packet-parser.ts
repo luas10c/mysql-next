@@ -3,8 +3,6 @@ import { readUInt24LE } from './buffer-reader'
 
 const HEADER_SIZE = 4
 const MAX_PACKET_PAYLOAD_LENGTH = 0xffffff
-// MySQL protocol hard limit: max_allowed_packet can never exceed 1GB.
-// Guarding the accumulated size prevents OOM from hostile/truncated streams.
 const DEFAULT_MAX_TOTAL_PACKET_SIZE = 0x40000000
 
 export interface Packet {
@@ -15,9 +13,6 @@ export interface Packet {
 export type PacketCallback = (packet: Packet) => void
 
 export class PacketParser extends EventEmitter {
-  // Chunks are accumulated without copying; they are concatenated once a
-  // complete packet is buffered (previously every push copied the whole
-  // accumulated buffer, which is quadratic for large packets).
   private _chunks: Buffer[] = []
   private _bytesBuffered = 0
   private _largePacketChunks: Buffer[] = []
@@ -120,9 +115,6 @@ export class PacketParser extends EventEmitter {
         this._largePacketBytes = 0
       }
 
-      // Zero-alloc fast path for the internal callback: packet handling is
-      // synchronous, so a single reusable envelope is safe. Event listeners
-      // may retain references, so they always receive a fresh object.
       if (this._onPacket) {
         const envelope = (this._envelope ??= {
           sequenceId,

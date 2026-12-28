@@ -45,7 +45,6 @@ describe('sql helpers', () => {
       '\'2024-01-02 03:04:05\''
     )
     expect(escapeValue(Buffer.from([0xab]))).toBe('X\'ab\'')
-    // S7 regression: quotes are doubled, safe under NO_BACKSLASH_ESCAPES.
     expect(escapeValue('a\'b')).toBe('\'a\'\'b\'')
     expect(() => escapeValue(Number.NaN)).toThrow(
       'Non-finite numbers cannot be used in SQL'
@@ -56,7 +55,6 @@ describe('sql helpers', () => {
     const fragment = new SqlFragment('(?, ?)', [1, 2])
     const identifier = new SqlIdentifier('users.name')
 
-    // S1 regression: a bare array must never expand into IN (...).
     expect(() =>
       buildQuery(
         tpl(['SELECT ', ' FROM users WHERE id = ', ' AND status = ', '']),
@@ -74,7 +72,6 @@ describe('sql helpers', () => {
       'sql([...])'
     )
 
-    // Explicit sql([]) fragment expands to IN (NULL) for = ...
     expect(
       buildQuery(tpl(['WHERE id = ', '']), new SqlFragment('(NULL)', []))
     ).toEqual({
@@ -82,7 +79,6 @@ describe('sql helpers', () => {
       values: []
     })
 
-    // ... and to NOT IN for != / <> (B12 regression).
     expect(buildQuery(tpl(['WHERE id != ', '']), fragment)).toEqual({
       text: 'WHERE id NOT IN (?, ?)',
       values: [1, 2]

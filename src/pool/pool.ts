@@ -94,8 +94,6 @@ export class Pool extends EventEmitter {
     this._drainTimeout = resolved.drainTimeout ?? 30_000
     this._resetOnRelease = resolved.resetOnRelease ?? false
 
-    // Only forward connection 'query' events while the pool has listeners,
-    // so the connection hot path stays allocation-free for most users.
     const emitter = this as EventEmitter
     emitter.on('newListener', (event: string) => {
       if (event === 'query') this._setQueryForwarding(true)
@@ -209,8 +207,6 @@ export class Pool extends EventEmitter {
     if (this._closed) throw new Error('Pool is closed')
     const startedAt = Date.now()
 
-    // LIFO reuse keeps the working set small; only the taken connection
-    // gets its socket ref()'d so idle sockets never pin the process.
     while (this._idle.length > 0) {
       const entry = this._idle.pop()!
       clearTimeout(entry.timer)
@@ -294,13 +290,8 @@ export class Pool extends EventEmitter {
   }
 
   release(conn: Connection): void {
-    // Double-release guard: recycling the same socket twice would push it
-    // into the idle queue twice and hand it to two consumers at once.
-    // Checked first so phantom releases never emit events.
     if (this._recycling.has(conn)) return
 
-    // Only a connection currently checked out can be released; releasing
-    // an idle/foreign connection is ignored so it is never queued twice.
     if (!this._active.has(conn)) return
 
     this._active.delete(conn)
@@ -309,11 +300,6 @@ export class Pool extends EventEmitter {
 
     this._recycling.add(conn)
 
-    // Fast path: hand the connection straight back without a server round
-    // trip. Session state survives between borrows, which keeps prepared
-    // statement caches warm — matching mainstream driver defaults.
-    // Exception: a connection left inside a transaction or with altered
-    // session state (SET/USE) is always reset before reuse.
     const needsReset
       = this._resetOnRelease
         || (conn as Connection & { inTransaction?: boolean }).inTransaction
@@ -346,7 +332,6 @@ export class Pool extends EventEmitter {
         waiter.resolve(conn)
       }
       else {
-        // Never hand a dead connection to a waiter: replace it.
         conn.destroy()
         this._creating++
         void this._createConnection()
@@ -426,7 +411,6 @@ export class Pool extends EventEmitter {
         return
       }
     }
-    // Fallback for entries pushed manually (tests): linear scan.
     const arr = this._idle.toArray()
     const idx = arr.findIndex((e) => e.conn === conn)
     if (idx !== -1) {
@@ -492,7 +476,6 @@ export class Pool extends EventEmitter {
       reject(new Error('Pool is closing'))
     }
 
-    // Gracefully end idle connections (COM_QUIT) right away.
     const idleArr = this._idle.toArray()
     this._idle.clear()
     this._idleByConn.clear()
@@ -501,7 +484,6 @@ export class Pool extends EventEmitter {
       return conn
     })
 
-    // Drain in-flight work up to drainTimeout, then force-destroy.
     const deadline = Date.now() + this._drainTimeout
     while (
       (this._active.size > 0
