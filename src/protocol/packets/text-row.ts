@@ -21,12 +21,16 @@ export function setRowCell(
   key: string,
   value: unknown
 ): void {
-  Object.defineProperty(row, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true
-  })
+  if (key === '__proto__') {
+    Object.defineProperty(row, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    })
+    return
+  }
+  row[key] = value
 }
 
 export function castBigIntValue(value: bigint, mode: BigIntMode = 'safe'): number | bigint {
@@ -247,6 +251,7 @@ export interface CompiledRowDecoder {
   keys: string[]
   readers: CellReader[]
   rowsAsArray?: boolean
+  hasProtoKey?: boolean
 }
 
 // Reusable scratch returned by readTextCell: callers consume it
@@ -447,20 +452,23 @@ export function compileRowDecoder(
   const keys = decodeOptions.rowsAsArray
     ? columns.map((_, i) => String(i))
     : precomputeColumnKeys(columns)
+  const hasProtoKey = !decodeOptions.rowsAsArray && keys.includes('__proto__')
   const readers = columns.map((col, i) =>
     compileCellReader(col, typeParsers, keys[i], decodeOptions))
-  return { keys, readers, rowsAsArray: decodeOptions.rowsAsArray }
+  return { keys, readers, rowsAsArray: decodeOptions.rowsAsArray, hasProtoKey }
 }
 
 export function decodeCompiledRow(
   payload: Buffer,
   decoder: CompiledRowDecoder
 ): Row {
-  // Null-prototype rows make a column named "__proto__" an ordinary own
-  // property instead of mutating the row's prototype (B17).
+  // Use a null-prototype row only when a column is literally named
+  // "__proto__" (B17), keeping the V8 fast path ({}) for normal queries.
   const row: Row = decoder.rowsAsArray
     ? ([] as unknown as Row)
-    : (Object.create(null) as Row)
+    : decoder.hasProtoKey
+      ? (Object.create(null) as Row)
+      : {}
   let offset = 0
   const { readers } = decoder
   for (let i = 0; i < readers.length; i++) {
