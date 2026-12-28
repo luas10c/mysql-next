@@ -173,6 +173,7 @@ describe('Pool release lifecycle', () => {
     const waiterPool = new Pool({ max: 0, acquireTimeout: 100 })
     const waitPromise = waiterPool.acquire()
     const waiterConn = asTestConnection(createFakeConnection())
+    waiterPool._active.add(waiterConn)
     waiterPool.release(waiterConn)
     await expect(waitPromise).resolves.toBe(waiterConn)
 
@@ -220,15 +221,58 @@ describe('Pool release lifecycle', () => {
     expect(pool.idleCount).toBe(0)
   })
 
-  it('destroys instead of idling when releasing after close', () => {
+  it('ends instead of idling when releasing after close', () => {
     const pool = new Pool({})
     ;(pool as unknown as { _closed: boolean })._closed = true
     const conn = asTestConnection(createFakeConnection())
+    pool._active.add(conn)
 
     pool.release(conn)
 
-    expect(conn.destroy).toHaveBeenCalled()
+    expect(conn.end).toHaveBeenCalled()
     expect(pool.idleCount).toBe(0)
+  })
+
+  it('ignores a second release of the same connection (C3 regression)', () => {
+    const pool = new Pool({})
+    const conn = asTestConnection(createFakeConnection())
+    pool._active.add(conn)
+    pool.release(conn)
+    pool.release(conn)
+    pool.release(conn)
+    expect(pool.idleCount).toBe(1)
+  })
+
+  it('counts connections being created against max (C4 regression)', async () => {
+    const pool = new Pool({ max: 2, acquireTimeout: 5_000 })
+    const internals = asPoolWithInternals(pool)
+    let created = 0
+    let releaseCreate: (() => void) | undefined
+    internals._createConnection = jest.fn(
+      () =>
+        new Promise<Connection>((resolve) => {
+          created++
+          const conn = asTestConnection(createFakeConnection())
+          releaseCreate = () => resolve(conn)
+          // resolve each pending creation on next tick of the test
+          setTimeout(() => resolve(conn), 1)
+        })
+    ) as unknown as PoolInternals['_createConnection']
+    const a = pool.acquire()
+    const b = pool.acquire()
+    const c = pool.acquire().catch((e: Error) => e)
+    // Third acquire must wait instead of creating a third connection.
+    await new Promise((r) => setTimeout(r, 10))
+    expect(created).toBe(2)
+    expect(pool.waitingCount).toBe(1)
+    const [connA, connB] = await Promise.all([a, b])
+    pool.release(connA as Connection)
+    const third = await c
+    expect(third).toBe(connA)
+    pool.release(connB as Connection)
+    pool.release(third as Connection)
+    await pool.end()
+    void releaseCreate
   })
 
   it('resets the session before returning a connection to idle when enabled', async () => {
@@ -337,7 +381,7 @@ describe('Pool release lifecycle', () => {
     closedInternals._closed = true
     const closedConn = asTestConnection(createFakeConnection())
     await closedInternals._recycleConnection(closedConn)
-    expect(closedConn.destroy).toHaveBeenCalled()
+    expect(closedConn.end).toHaveBeenCalled()
 
     const idlePool = new Pool({ idleTimeout: 1 })
     const idleInternals = asPoolWithInternals(idlePool)
@@ -374,7 +418,7 @@ describe('Pool release lifecycle', () => {
   })
 
   it('supports query, withConnection, end, destroy and stats', async () => {
-    const pool = new Pool({})
+    const pool = new Pool({ drainTimeout: 10 })
     const internals = asPoolWithInternals(pool)
     const conn = asTestConnection(createFakeConnection())
     conn.query = jest.fn(async () => ({ ok: true }) as unknown as QueryResult)

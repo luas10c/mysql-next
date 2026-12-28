@@ -41,6 +41,22 @@ export class FastQueue<T> {
     return node.value
   }
 
+  pop(): T | undefined {
+    if (!this.tail) return undefined
+    const node = this.tail
+    this.tail = node.prev
+    if (this.tail) {
+      this.tail.next = null
+    }
+    else {
+      this.head = null
+    }
+    node.next = null
+    node.prev = null
+    this._size--
+    return node.value
+  }
+
   remove(node: QueueNode<T> | null): boolean {
     if (node === null) return false
     if (node.prev) {

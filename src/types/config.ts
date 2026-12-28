@@ -41,6 +41,8 @@ export interface PoolOptions extends ConnectionOptions {
   max?: number
   idleTimeout?: number
   acquireTimeout?: number
+  /** Max time pool.end() waits for in-flight queries before destroying. */
+  drainTimeout?: number
   /**
    * Runs COM_RESET_CONNECTION on every release, guaranteeing each borrower a
    * clean session (user vars, temp state and prepared statements are wiped).
@@ -50,15 +52,15 @@ export interface PoolOptions extends ConnectionOptions {
   resetOnRelease?: boolean
 }
 
-export type SqlPrimitive
-  = | string
-    | number
-    | bigint
-    | boolean
-    | null
-    | undefined
-    | Date
-    | Buffer
+export type SqlPrimitive =
+  | string
+  | number
+  | bigint
+  | boolean
+  | null
+  | undefined
+  | Date
+  | Buffer
 
 export interface OkPacket {
   affectedRows: number
@@ -85,6 +87,6 @@ export type InsertResult = CommandResult<'INSERT'>
 export type UpdateResult = CommandResult<'UPDATE'>
 export type DeleteResult = CommandResult<'DELETE'>
 
-export type QueryResult<T = Record<string, unknown>>
-  = | QueryRows<T>
-    | CommandResult
+export type QueryResult<T = Record<string, unknown>> =
+  | QueryRows<T>
+  | CommandResult

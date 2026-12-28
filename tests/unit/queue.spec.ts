@@ -47,6 +47,20 @@ describe('FastQueue', () => {
     expect(q.remove(fakeDetachedNode)).toBe(false)
   })
 
+  it('pops from the tail in LIFO order', () => {
+    const q = new FastQueue<string>()
+    expect(q.pop()).toBeUndefined()
+    q.push('a')
+    q.push('b')
+    q.push('c')
+    expect(q.pop()).toBe('c')
+    expect(q.pop()).toBe('b')
+    expect(q.length).toBe(1)
+    expect(q.pop()).toBe('a')
+    expect(q.pop()).toBeUndefined()
+    expect(q.length).toBe(0)
+  })
+
   it('shifts elements in sequence until empty', () => {
     const q = new FastQueue<string>()
     expect(q.toArray()).toEqual([])
