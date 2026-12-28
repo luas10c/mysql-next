@@ -1,10 +1,11 @@
 import { defineConfig } from 'jest'
 
 export default defineConfig({
+  extensionsToTreatAsEsm: ['.ts'],
   testMatch: ['<rootDir>/tests/unit/**/*.spec.ts'],
   testEnvironment: 'node',
   transform: {
-    '^.+\\.(t|j)sx?$': '@swc/jest'
+    '^.+\\.(t|j)sx?$': ['@oxsun/jest', { sourcemap: false }]
   },
   moduleNameMapper: {
     '^#/(.*)$': '<rootDir>/src/$1',
