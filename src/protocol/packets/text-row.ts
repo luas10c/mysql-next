@@ -1,8 +1,35 @@
-import { readLengthEncodedString } from '../buffer-reader'
+import { readLengthEncodedInt, readLengthEncodedString } from '../buffer-reader'
 import { Types } from '../../utils/constants'
 import type { ColumnInfo, MysqlTypeParsers, MysqlTypeParser } from '../../types'
 
 type Row = Record<string, unknown>
+
+const BINARY_COLUMN_TYPES = new Set<number>([
+  Types.BIT,
+  Types.TINY_BLOB,
+  Types.MEDIUM_BLOB,
+  Types.LONG_BLOB,
+  Types.BLOB,
+  Types.GEOMETRY
+])
+
+/** Binary columns (charset 63 or blob/bit/geometry types) must never be
+ * decoded as UTF-8 text; their raw bytes are returned as Buffer. */
+export function isBinaryColumn(col: ColumnInfo): boolean {
+  return col.charsetNr === 63 || BINARY_COLUMN_TYPES.has(col.columnType)
+}
+
+export function readLengthEncodedBytes(
+  payload: Buffer,
+  offset: number
+): { value: Buffer | null, bytesRead: number } {
+  const { value: len, bytesRead } = readLengthEncodedInt(payload, offset)
+  if (len === null) return { value: null, bytesRead }
+  return {
+    value: Buffer.from(payload.subarray(offset + bytesRead, offset + bytesRead + len)),
+    bytesRead: bytesRead + len
+  }
+}
 
 export function getColumnKey(column: ColumnInfo): string {
   return column.nameAlias || column.name
@@ -122,6 +149,11 @@ export function decodeTextRow(
       row[key] = null
       offset += 1
     }
+    else if (isBinaryColumn(col)) {
+      const { value, bytesRead } = readLengthEncodedBytes(payload, offset)
+      offset += bytesRead
+      row[key] = value
+    }
     else {
       const { value, bytesRead } = readLengthEncodedString(payload, offset)
       offset += bytesRead
@@ -181,11 +213,31 @@ function readTextCell(
   return { value: null, next: offset + 1 }
 }
 
+function readTextCellBytes(
+  payload: Buffer,
+  offset: number
+): { value: Buffer | null, next: number } {
+  const { value, bytesRead } = readLengthEncodedBytes(payload, offset)
+  return { value, next: offset + bytesRead }
+}
+
 function compileCellReader(
   col: ColumnInfo,
   typeParsers: MysqlTypeParsers,
   key: string
 ): CellReader {
+  if (isBinaryColumn(col)) {
+    return (row, payload, offset) => {
+      if (payload[offset] === 0xfb) {
+        row[key] = null
+        return offset + 1
+      }
+      const cell = readTextCellBytes(payload, offset)
+      row[key] = cell.value
+      return cell.next
+    }
+  }
+
   const customParser = getTypeParser(col, typeParsers)
   if (customParser) {
     return (row, payload, offset) => {
@@ -291,8 +343,7 @@ export function compileRowDecoder(
 ): CompiledRowDecoder {
   const keys = precomputeColumnKeys(columns)
   const readers = columns.map((col, i) =>
-    compileCellReader(col, typeParsers, keys[i])
-  )
+    compileCellReader(col, typeParsers, keys[i]))
   return { keys, readers }
 }
 

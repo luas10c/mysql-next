@@ -1,7 +1,12 @@
 import { readLengthEncodedInt } from '../buffer-reader'
 import { Types, FieldFlags } from '../../utils/constants'
 import type { ColumnInfo, MysqlTypeParsers } from '../../types'
-import { castTextValue, precomputeColumnKeys } from './text-row'
+import {
+  castTextValue,
+  isBinaryColumn,
+  precomputeColumnKeys,
+  readLengthEncodedBytes
+} from './text-row'
 
 type Row = Record<string, unknown>
 
@@ -111,6 +116,11 @@ export function readBinaryValue(
 
   if (t === Types.TIME) {
     return readBinaryTime(buf, offset)
+  }
+
+  if (isBinaryColumn(col)) {
+    const { value, bytesRead } = readLengthEncodedBytes(buf, offset)
+    return { value, bytesRead }
   }
 
   const { value: len, bytesRead: lb } = readLengthEncodedInt(buf, offset)

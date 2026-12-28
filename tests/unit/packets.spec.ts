@@ -429,10 +429,33 @@ describe('decodeTextRow', () => {
     const double = Buffer.alloc(8)
     double.writeDoubleLE(4.5, 0)
     const dt = Buffer.from([
-      11, 0xe8, 0x07, 1, 2, 3, 4, 5, 0x40, 0x0d, 0x03, 0x00
+      11,
+      0xe8,
+      0x07,
+      1,
+      2,
+      3,
+      4,
+      5,
+      0x40,
+      0x0d,
+      0x03,
+      0x00
     ])
     const time = Buffer.from([
-      12, 1, 1, 0, 0, 0, 6, 7, 8, 0x40, 0x0d, 0x03, 0x00
+      12,
+      1,
+      1,
+      0,
+      0,
+      0,
+      6,
+      7,
+      8,
+      0x40,
+      0x0d,
+      0x03,
+      0x00
     ])
     const payload = Buffer.concat([
       Buffer.from([0x00]),
@@ -676,7 +699,7 @@ describe('compiled row decoder', () => {
     expect(row.j).toBe('str')
     expect(row.dateOnly).toEqual(new Date(2024, 5, 15))
     expect(row.ts).toEqual(new Date(2024, 5, 15, 1, 2, 3))
-    expect(row.geom).toBe('raw-bytes')
+    expect(row.geom).toEqual(Buffer.from('raw-bytes'))
     expect(row.typedNull).toBe('ignored')
     expect(row.custAlias).toBe(77)
 
@@ -685,6 +708,36 @@ describe('compiled row decoder', () => {
       createColumn('s', Types.VAR_STRING)
     ]))
     expect(empty.s).toBe('')
+  })
+})
+
+describe('binary columns (C5 regression)', () => {
+  const rawBytes = Buffer.from([0xff, 0x00, 0xfe, 0x80])
+
+  it('returns Buffer for BLOB and charset-63 columns in text protocol', () => {
+    const payload = Buffer.concat([Buffer.from([rawBytes.length]), rawBytes])
+    const blobRow = decodeCompiledRow(
+      payload,
+      compileRowDecoder([createColumn('data', Types.BLOB)])
+    )
+    expect(blobRow.data).toEqual(rawBytes)
+
+    const binRow = decodeTextRow(payload, [
+      { ...createColumn('bin', Types.VAR_STRING), charsetNr: 63 }
+    ])
+    expect(binRow.bin).toEqual(rawBytes)
+  })
+
+  it('returns Buffer for binary columns in binary protocol', () => {
+    const payload = Buffer.concat([
+      Buffer.from([0x00, 0x00, rawBytes.length]),
+      rawBytes
+    ])
+    const row = decodeBinaryRow(payload, [createColumn('data', Types.BLOB)])
+    expect(row.data).toEqual(rawBytes)
+
+    const bitRow = decodeBinaryRow(payload, [createColumn('bits', Types.BIT)])
+    expect(bitRow.bits).toEqual(rawBytes)
   })
 })
 
