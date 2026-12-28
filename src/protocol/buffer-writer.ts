@@ -75,6 +75,12 @@ export class BufferWriter {
     this.offset += 8
   }
 
+  writeBigUInt64LE(value: bigint): void {
+    this.ensureCapacity(8)
+    this.buffer.writeBigUInt64LE(value, this.offset)
+    this.offset += 8
+  }
+
   writeDoubleLE(value: number): void {
     this.ensureCapacity(8)
     this.buffer.writeDoubleLE(value, this.offset)

@@ -59,8 +59,18 @@ describe('Commands module', () => {
     expect(() => buildValuesBuffer([NaN])).toThrow(
       'Non-finite numbers cannot be used in SQL'
     )
-    expect(() => buildValuesBuffer([Number.MAX_SAFE_INTEGER + 1])).toThrow(
-      'Unsafe integers cannot be used in SQL'
+    // B11 regression: unsafe integers and huge numbers go as DOUBLE.
+    expect(getMysqlType(Number.MAX_SAFE_INTEGER + 1)).toBe(Types.DOUBLE)
+    expect(getMysqlType(1e300)).toBe(Types.DOUBLE)
+    expect(getMysqlType(2 ** 53)).toBe(Types.DOUBLE)
+    expect(buildValuesBuffer([2 ** 53])).toHaveLength(8)
+    expect(getMysqlType(18446744073709551615n)).toBe(Types.LONGLONG)
+    expect(buildTypeBuffer([18446744073709551615n])[1]).toBe(0x80)
+    expect(buildValuesBuffer([18446744073709551615n]).readBigUInt64LE(0)).toBe(
+      18446744073709551615n
+    )
+    expect(() => getMysqlType(18446744073709551616n)).toThrow(
+      'out of 64-bit range'
     )
     // Unsupported param types must fail loudly instead of silently
     // serializing "[object Object]" or "1,2" into the wire protocol.

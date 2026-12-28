@@ -48,20 +48,27 @@ export function encodeDateTime(value: Date): Buffer {
   return buffer
 }
 
+const INT64_MAX = 9223372036854775807n
+const UINT64_MAX = 18446744073709551615n
+const INT64_MIN = -9223372036854775808n
+
 export function getMysqlType(val: SqlPrimitive): number {
   if (val === null || val === undefined) return Types.NULL
   if (typeof val === 'boolean') return Types.TINY
   if (typeof val === 'number' && !Number.isFinite(val)) {
     throw new Error('Non-finite numbers cannot be used in SQL')
   }
-  if (typeof val === 'number' && Number.isInteger(val)) {
-    if (!Number.isSafeInteger(val)) {
-      throw new Error('Unsafe integers cannot be used in SQL')
-    }
+  if (typeof val === 'number' && Number.isInteger(val) && Number.isSafeInteger(val)) {
     return val >= -0x80000000 && val <= 0x7fffffff ? Types.LONG : Types.LONGLONG
   }
+  // Non-integers and integers beyond the safe range go as DOUBLE.
   if (typeof val === 'number') return Types.DOUBLE
-  if (typeof val === 'bigint') return Types.LONGLONG
+  if (typeof val === 'bigint') {
+    if (val < INT64_MIN || val > UINT64_MAX) {
+      throw new RangeError('BigInt parameter out of 64-bit range')
+    }
+    return Types.LONGLONG
+  }
   if (val instanceof Date) return Types.DATETIME
   if (Buffer.isBuffer(val)) return Types.BLOB
   if (typeof val === 'string') return Types.VAR_STRING
@@ -73,7 +80,11 @@ export function buildTypeBuffer(values: SqlPrimitive[]): Buffer {
   const buf = Buffer.alloc(values.length * 2)
   values.forEach((v, i) => {
     buf.writeUInt8(getMysqlType(v), i * 2)
-    buf.writeUInt8(0, i * 2 + 1)
+    // Second byte is the unsigned flag: set it for bigints above int64.
+    buf.writeUInt8(
+      typeof v === 'bigint' && v > INT64_MAX ? 0x80 : 0,
+      i * 2 + 1
+    )
   })
   return buf
 }
@@ -86,10 +97,11 @@ export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
     if (typeof val === 'boolean') {
       writer.writeUInt8(val ? 1 : 0)
     }
-    else if (typeof val === 'number' && Number.isInteger(val)) {
-      if (!Number.isSafeInteger(val)) {
-        throw new Error('Unsafe integers cannot be used in SQL')
-      }
+    else if (
+      typeof val === 'number'
+      && Number.isInteger(val)
+      && Number.isSafeInteger(val)
+    ) {
       if (val >= -0x80000000 && val <= 0x7fffffff) {
         writer.writeInt32LE(val)
       }
@@ -104,7 +116,8 @@ export function buildValuesBuffer(values: SqlPrimitive[]): Buffer {
       writer.writeDoubleLE(val)
     }
     else if (typeof val === 'bigint') {
-      writer.writeBigInt64LE(val)
+      if (val > INT64_MAX) writer.writeBigUInt64LE(val)
+      else writer.writeBigInt64LE(val)
     }
     else if (val instanceof Date) {
       writer.writeBuffer(encodeDateTime(val))

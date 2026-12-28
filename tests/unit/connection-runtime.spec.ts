@@ -1279,7 +1279,7 @@ describe('Connection runtime helpers', () => {
     executeOkConn._getPreparedStatement = jest.fn(async () => ({
       id: 11,
       sql: 'SELECT ?',
-      params: [],
+      params: [{} as never],
       columns: [],
       cached: true,
       lastUsedAt: 1
@@ -1306,14 +1306,17 @@ describe('Connection runtime helpers', () => {
     expect(payload[12]).toBe(Types.LONGLONG)
     expect(payload.readBigInt64LE(14)).toBe(BigInt(2 ** 40))
 
-    expect(() =>
-      connection._executeStmt(
-        'SELECT ?',
-        { id: 1, cached: true },
-        [Number.MAX_SAFE_INTEGER + 1],
-        jest.fn(),
-        jest.fn()
-      )).toThrow('Unsafe integers cannot be used in SQL')
+    // B11 regression: unsafe integers are sent as DOUBLE, not rejected.
+    connection._executeStmt(
+      'SELECT ?',
+      { id: 1, cached: true },
+      [Number.MAX_SAFE_INTEGER + 1],
+      jest.fn(),
+      jest.fn()
+    )
+    const doublePayload = connection._sendPacket.mock.calls[1][0] as Buffer
+    expect(doublePayload[12]).toBe(Types.DOUBLE)
+    expect(doublePayload.readDoubleLE(14)).toBe(Number.MAX_SAFE_INTEGER + 1)
   })
 
   it('times out stalled connects and converts parser crashes into connection errors', async () => {
@@ -1388,5 +1391,29 @@ describe('Connection runtime helpers', () => {
     expect(resolve).toHaveBeenCalledTimes(1)
     const result = resolve.mock.calls[0][0] as { length: number }
     expect(result.length).toBe(3)
+  })
+
+  it('inlines values without preparing when prepare is false (P7/B16)', async () => {
+    const conn = new Connection({
+      prepare: false
+    }) as unknown as ConnTestDouble
+    conn._connected = true
+    conn._sendPacket = jest.fn()
+    const seen: string[] = []
+    conn._readQueryResult = jest.fn(
+      (sql: string, resolve: (v: unknown) => void) => {
+        seen.push(sql)
+        conn._current = null
+        resolve({ count: 0 })
+      }
+    )
+    await conn.query('SELECT ?', ['o\'reilly'])
+    expect(seen[0]).toContain('o\\\'reilly')
+    await expect(conn.query('SELECT ?', [1, 2])).rejects.toThrow(
+      'Parameter count mismatch'
+    )
+    await expect(conn.query('SELECT ?, ?', [1])).rejects.toThrow(
+      'Parameter count mismatch'
+    )
   })
 })

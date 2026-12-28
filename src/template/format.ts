@@ -9,16 +9,21 @@ function pad4(value: number): string {
   return String(value).padStart(4, '0')
 }
 
+function pad3(value: number): string {
+  return String(value).padStart(3, '0')
+}
+
 export function formatDateTime(value: Date): string {
   if (Number.isNaN(value.getTime())) {
     throw new Error('Invalid Date cannot be used in SQL')
   }
 
+  const fraction = value.getMilliseconds()
   return `${pad4(value.getFullYear())}-${pad2(value.getMonth() + 1)}-${pad2(
     value.getDate()
   )} ${pad2(value.getHours())}:${pad2(value.getMinutes())}:${pad2(
     value.getSeconds()
-  )}`
+  )}${fraction ? `.${pad3(fraction)}` : ''}`
 }
 
 export type EscapableValue = SqlPrimitive

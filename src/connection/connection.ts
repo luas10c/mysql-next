@@ -38,6 +38,7 @@ import {
   buildResetConnectionPayload,
   inferCommand
 } from '../commands'
+import { escapeValue } from '../template/format'
 import type {
   ConnectionOptions,
   ConnectionEvents,
@@ -762,7 +763,10 @@ export class Connection extends EventEmitter {
 
       const start = () => {
         this._sequenceId = 0
-        if (values.length > 0) {
+        if (values.length > 0 && this.options.prepare === false) {
+          this._executeInlineQuery(sql, values, timedResolve, timedReject)
+        }
+        else if (values.length > 0) {
           void this._executePrepared(sql, values, timedResolve, timedReject)
         }
         else {
@@ -790,6 +794,43 @@ export class Connection extends EventEmitter {
     this._readQueryResult(sql, resolve, reject, false)
   }
 
+  /** prepare:false path: inline escaped values into a text query instead
+   * of round-tripping PREPARE/EXECUTE/CLOSE for every query. */
+  private _executeInlineQuery(
+    sql: string,
+    values: SqlPrimitive[],
+    resolve: ResolveQuery,
+    reject: RejectQuery
+  ): void {
+    let index = 0
+    let text: string
+    try {
+      text = sql.replace(/\?/g, () => {
+        if (index >= values.length) {
+          throw new Error(
+            `Parameter count mismatch: statement expects more than ${values.length} parameters`
+          )
+        }
+        return escapeValue(values[index++])
+      })
+    }
+    catch (err) {
+      this._finishCurrent()
+      reject(err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+    if (index !== values.length) {
+      this._finishCurrent()
+      reject(
+        new Error(
+          `Parameter count mismatch: statement expects ${index} parameters, got ${values.length}`
+        )
+      )
+      return
+    }
+    this._executeTextQuery(text, resolve, reject)
+  }
+
   /* istanbul ignore next */
   private async _executePrepared(
     sql: string,
@@ -799,6 +840,11 @@ export class Connection extends EventEmitter {
   ): Promise<void> {
     try {
       const stmt = await this._getPreparedStatement(sql)
+      if (stmt.params.length !== values.length) {
+        throw new Error(
+          `Parameter count mismatch: statement expects ${stmt.params.length} parameters, got ${values.length}`
+        )
+      }
       this._executeStmt(sql, stmt, values, resolve, reject)
     }
     catch (err) {
