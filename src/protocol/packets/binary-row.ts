@@ -197,6 +197,116 @@ export interface CompiledBinaryRowDecoder {
   nullBitmapSize: number
   rowsAsArray?: boolean
   hasProtoKey?: boolean
+  fastDecode?: (payload: Buffer) => Row
+}
+
+function buildBinaryValueExpr(
+  col: ColumnInfo,
+  off: string
+): { expr: string, advance: string } | null {
+  const t = col.columnType
+  const unsigned = (col.flags & FieldFlags.UNSIGNED) !== 0
+  if (t === Types.NULL) return { expr: 'null', advance: '' }
+  if (t === Types.TINY) {
+    return {
+      expr: unsigned ? `buf.readUInt8(${off})` : `buf.readInt8(${off})`,
+      advance: `${off}+=1;`
+    }
+  }
+  if (t === Types.SHORT || t === Types.YEAR) {
+    return {
+      expr: unsigned ? `buf.readUInt16LE(${off})` : `buf.readInt16LE(${off})`,
+      advance: `${off}+=2;`
+    }
+  }
+  if (t === Types.LONG || t === Types.INT24) {
+    return {
+      expr: unsigned ? `buf.readUInt32LE(${off})` : `buf.readInt32LE(${off})`,
+      advance: `${off}+=4;`
+    }
+  }
+  if (t === Types.FLOAT) {
+    return { expr: `float32Shortest(buf.readFloatLE(${off}))`, advance: `${off}+=4;` }
+  }
+  if (t === Types.DOUBLE) {
+    return { expr: `buf.readDoubleLE(${off})`, advance: `${off}+=8;` }
+  }
+  if (t === Types.LONGLONG) {
+    const read = unsigned ? `buf.readBigUInt64LE(${off})` : `buf.readBigInt64LE(${off})`
+    return { expr: `castBigIntValue(${read},bigintMode)`, advance: `${off}+=8;` }
+  }
+  if (
+    !isBinaryColumn(col)
+    && (t === Types.VAR_STRING || t === Types.VARCHAR || t === Types.STRING)
+  ) {
+    return { expr: `readStr(buf)`, advance: '' }
+  }
+  return null
+}
+
+function compileFastBinaryDecoder(
+  columns: ColumnInfo[],
+  keys: string[],
+  nullByteOffsets: number[],
+  nullBitMasks: number[],
+  nullBitmapSize: number,
+  decodeOptions: DecodeOptions
+): ((payload: Buffer) => Row) | undefined {
+  if (columns.length === 0 || decodeOptions.rowsAsArray) return undefined
+  const lines: string[] = [`let o=${1 + nullBitmapSize},l=0;`]
+  const props: string[] = []
+
+  for (let i = 0; i < columns.length; i++) {
+    const spec = buildBinaryValueExpr(columns[i], 'o')
+    if (!spec) return undefined
+    const v = `v${i}`
+    const cond = `buf[${nullByteOffsets[i]}]&${nullBitMasks[i]}`
+    if (spec.expr === 'readStr(buf)') {
+      lines.push(
+        `let ${v}=null;if(!(${cond})){l=buf[o];if(l<0xfb){${v}=buf.toString('utf8',o+1,o+1+l);o+=1+l;}else{const s=readStr(buf,o);${v}=s.v;o=s.o;}}`
+      )
+    }
+    else {
+      lines.push(
+        `let ${v}=null;if(!(${cond})){${v}=${spec.expr};${spec.advance}}`
+      )
+    }
+    props.push(`${JSON.stringify(keys[i])}:${v}`)
+  }
+
+  lines.push(`return{${props.join(',')}};`)
+  try {
+    const readStr = (buf: Buffer, off: number) => {
+      const len = buf[off]
+      if (len === 0xfb) return { v: null, o: off + 1 }
+      if (len === 0xfc) {
+        const n = buf.readUInt16LE(off + 1)
+        return { v: buf.toString('utf8', off + 3, off + 3 + n), o: off + 3 + n }
+      }
+      if (len === 0xfd) {
+        const n = buf[off + 1] | (buf[off + 2] << 8) | (buf[off + 3] << 16)
+        return { v: buf.toString('utf8', off + 4, off + 4 + n), o: off + 4 + n }
+      }
+      if (len === 0xfe) {
+        const n = Number(buf.readBigUInt64LE(off + 1))
+        return { v: buf.toString('utf8', off + 9, off + 9 + n), o: off + 9 + n }
+      }
+      return { v: null, o: off + 1 }
+    }
+    const factory = new Function(
+      'float32Shortest',
+      'castBigIntValue',
+      'bigintMode',
+      'readStr',
+      `return function decode(buf){${lines.join('')}}`
+    )
+    return factory(float32Shortest, castBigIntValue, decodeOptions.bigintMode, readStr) as (
+      payload: Buffer
+    ) => Row
+  }
+  catch {
+    return undefined
+  }
 }
 
 function compileBinaryCellReader(
@@ -309,14 +419,28 @@ export function compileBinaryRowDecoder(
     readers[i] = compileBinaryCellReader(columns[i], keys[i], typeParsers, decodeOptions)
   }
 
+  const nullBitmapSize = Math.ceil((columns.length + 2) / 8)
+  const hasCustomParser = Object.keys(typeParsers).length > 0
+  const fastDecode = !hasProtoKey && !hasCustomParser
+    ? compileFastBinaryDecoder(
+        columns,
+        keys,
+        nullByteOffsets,
+        nullBitMasks,
+        nullBitmapSize,
+        decodeOptions
+      )
+    : undefined
+
   return {
     keys,
     readers,
     nullByteOffsets,
     nullBitMasks,
-    nullBitmapSize: Math.ceil((columns.length + 2) / 8),
+    nullBitmapSize,
     rowsAsArray: decodeOptions.rowsAsArray,
-    hasProtoKey
+    hasProtoKey,
+    fastDecode
   }
 }
 
@@ -324,6 +448,7 @@ export function decodeCompiledBinaryRow(
   payload: Buffer,
   decoder: CompiledBinaryRowDecoder
 ): Row {
+  if (decoder.fastDecode) return decoder.fastDecode(payload)
   const row: Row = decoder.rowsAsArray
     ? ([] as unknown as Row)
     : decoder.hasProtoKey

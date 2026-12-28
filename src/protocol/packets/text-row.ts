@@ -253,6 +253,7 @@ export interface CompiledRowDecoder {
   readers: CellReader[]
   rowsAsArray?: boolean
   hasProtoKey?: boolean
+  fastDecode?: (payload: Buffer) => Row
 }
 
 // Reusable scratch returned by readTextCell: callers consume it
@@ -471,6 +472,67 @@ function castLONGLONGSlow(raw: string, mode: BigIntMode = 'safe'): bigint | numb
   return castBigIntValue(BigInt(raw), mode)
 }
 
+function compileFastTextDecoder(
+  columns: ColumnInfo[],
+  keys: string[],
+  typeParsers: MysqlTypeParsers,
+  decodeOptions: DecodeOptions
+): ((payload: Buffer) => Row) | undefined {
+  if (columns.length === 0 || decodeOptions.rowsAsArray) return undefined
+  const lines: string[] = ['let o=0,l=0,e=0,n=0,neg=false;']
+  const props: string[] = []
+
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i]
+    if (isBinaryColumn(col) || getTypeParser(col, typeParsers)) return undefined
+    const t = col.columnType
+    const v = `v${i}`
+    if (
+      t === Types.TINY
+      || t === Types.SHORT
+      || t === Types.LONG
+      || t === Types.INT24
+      || t === Types.YEAR
+    ) {
+      lines.push(
+        `let ${v}=null;l=buf[o];if(l===0xfb){o+=1;}else if(l<0xfb){o+=1;e=o+l;neg=false;if(o<e&&buf[o]===45){neg=true;o+=1;}n=0;while(o<e){n=n*10+(buf[o++]-48);}${v}=neg?-n:n;}else{const s=readTextCell(buf,o);${v}=s.value===null?null:parseInt(s.value,10);o=s.next;}`
+      )
+    }
+    else if (t === Types.FLOAT || t === Types.DOUBLE) {
+      lines.push(
+        `let ${v}=null;l=buf[o];if(l===0xfb){o+=1;}else if(l<0xfb){${v}=parseFloat(buf.toString('utf8',o+1,o+1+l));o+=1+l;}else{const s=readTextCell(buf,o);${v}=s.value===null?null:parseFloat(s.value);o=s.next;}`
+      )
+    }
+    else if (
+      t === Types.VAR_STRING
+      || t === Types.VARCHAR
+      || t === Types.STRING
+      || t === Types.DECIMAL
+      || t === Types.NEWDECIMAL
+    ) {
+      lines.push(
+        `let ${v}=null;l=buf[o];if(l===0xfb){o+=1;}else if(l<0xfb){${v}=buf.toString('utf8',o+1,o+1+l);o+=1+l;}else{const s=readTextCell(buf,o);${v}=s.value;o=s.next;}`
+      )
+    }
+    else {
+      return undefined
+    }
+    props.push(`${JSON.stringify(keys[i])}:${v}`)
+  }
+
+  lines.push(`return{${props.join(',')}};`)
+  try {
+    const factory = new Function(
+      'readTextCell',
+      `return function decode(buf){${lines.join('')}}`
+    )
+    return factory(readTextCell) as (payload: Buffer) => Row
+  }
+  catch {
+    return undefined
+  }
+}
+
 export function compileRowDecoder(
   columns: ColumnInfo[],
   typeParsers: MysqlTypeParsers = {},
@@ -482,13 +544,17 @@ export function compileRowDecoder(
   const hasProtoKey = !decodeOptions.rowsAsArray && keys.includes('__proto__')
   const readers = columns.map((col, i) =>
     compileCellReader(col, typeParsers, keys[i], decodeOptions))
-  return { keys, readers, rowsAsArray: decodeOptions.rowsAsArray, hasProtoKey }
+  const fastDecode = !hasProtoKey
+    ? compileFastTextDecoder(columns, keys, typeParsers, decodeOptions)
+    : undefined
+  return { keys, readers, rowsAsArray: decodeOptions.rowsAsArray, hasProtoKey, fastDecode }
 }
 
 export function decodeCompiledRow(
   payload: Buffer,
   decoder: CompiledRowDecoder
 ): Row {
+  if (decoder.fastDecode) return decoder.fastDecode(payload)
   const row: Row = decoder.rowsAsArray
     ? ([] as unknown as Row)
     : decoder.hasProtoKey
