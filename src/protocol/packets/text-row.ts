@@ -451,9 +451,15 @@ function compileCellReader(
 
   // VAR_STRING / VARCHAR / STRING / BLOB family and unknown types: raw text.
   return (row, payload, offset) => {
-    if (payload[offset] === 0xfb) {
+    const len = payload[offset]
+    if (len === 0xfb) {
       row[key] = null
       return offset + 1
+    }
+    if (len < 0xfb) {
+      const end = offset + 1 + len
+      row[key] = payload.toString('utf8', offset + 1, end)
+      return end
     }
     const cell = readTextCell(payload, offset)
     row[key] = cell.value
