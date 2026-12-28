@@ -55,27 +55,43 @@ describe('sql helpers', () => {
     const fragment = new SqlFragment('(?, ?)', [1, 2])
     const identifier = new SqlIdentifier('users.name')
 
-    expect(
+    // S1 regression: a bare array must never expand into IN (...).
+    expect(() =>
       buildQuery(
         tpl(['SELECT ', ' FROM users WHERE id = ', ' AND status = ', '']),
         identifier,
-        [1, 2],
+        [1, 2] as never,
         'active'
-      )
-    ).toEqual({
-      text: 'SELECT `users`.`name` FROM users WHERE id IN (?, ?) AND status = ?',
-      values: [1, 2, 'active']
-    })
+      )).toThrow('sql([...])')
 
     expect(buildQuery(tpl(['WHERE id = ', '']), fragment)).toEqual({
       text: 'WHERE id IN (?, ?)',
       values: [1, 2]
     })
 
-    expect(buildQuery(tpl(['WHERE id = ', '']), [])).toEqual({
+    expect(() => buildQuery(tpl(['WHERE id = ', '']), [] as never)).toThrow(
+      'sql([...])'
+    )
+
+    // Explicit sql([]) fragment expands to IN (NULL) for = ...
+    expect(
+      buildQuery(tpl(['WHERE id = ', '']), new SqlFragment('(NULL)', []))
+    ).toEqual({
       text: 'WHERE id IN (NULL)',
       values: []
     })
+
+    // ... and to NOT IN for != / <> (B12 regression).
+    expect(buildQuery(tpl(['WHERE id != ', '']), fragment)).toEqual({
+      text: 'WHERE id NOT IN (?, ?)',
+      values: [1, 2]
+    })
+    expect(buildQuery(tpl(['WHERE id <> ', '']), fragment)).toEqual({
+      text: 'WHERE id NOT IN (?, ?)',
+      values: [1, 2]
+    })
+    expect(() =>
+      buildQuery(tpl(['WHERE id >= ', '']), fragment)).toThrow('NOT IN')
 
     expect(buildQuery(tpl(['SELECT ', '']), { a: 1 } as never)).toEqual({
       text: 'SELECT ?',
@@ -99,10 +115,9 @@ describe('sql helpers', () => {
       text: 'SELECT (?, ?)',
       values: [1, 2]
     })
-    expect(buildQuery(tpl(['WHERE ids ', '']), [1, 2])).toEqual({
-      text: 'WHERE ids (?, ?)',
-      values: [1, 2]
-    })
+    expect(() => buildQuery(tpl(['WHERE ids ', '']), [1, 2] as never)).toThrow(
+      'sql([...])'
+    )
   })
 
   it('creates helper fragments for arrays and objects', () => {

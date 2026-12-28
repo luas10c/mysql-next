@@ -55,16 +55,21 @@ function normalizeValue(val: unknown): SqlPrimitive {
   if (val === undefined) return null
   if (val instanceof Date) return val
   if (Buffer.isBuffer(val)) return val
+  if (Array.isArray(val)) {
+    throw new TypeError(
+      'Array values are not accepted as a single parameter; '
+      + 'wrap explicit lists with sql([...]) to expand them'
+    )
+  }
   if (typeof val === 'object' && val !== null) return JSON.stringify(val)
   return val as SqlPrimitive
 }
 
-export type TemplateInterpolation
-  = | SqlPrimitive
-    | SqlFragment
-    | SqlIdentifier
-    | SqlPrimitive[]
-    | Record<string, SqlPrimitive>
+export type TemplateInterpolation =
+  | SqlPrimitive
+  | SqlFragment
+  | SqlIdentifier
+  | Record<string, SqlPrimitive>
 
 export interface BuiltQuery {
   text: string
@@ -86,8 +91,21 @@ export function buildQuery(
 
       if (val instanceof SqlFragment) {
         const fragSql = val.sql
-        if (/^\s*\([\s?,]*\)\s*$/.test(fragSql) && /=\s*$/.test(text)) {
-          text = text.replace(/=\s*$/, 'IN ')
+        const isListFragment = /^\s*\([\s?,]*\)\s*$/.test(fragSql)
+          || fragSql.trim() === '(NULL)'
+        if (isListFragment) {
+          if (/(?:!=|<>)\s*$/.test(text)) {
+            text = text.replace(/\s*(?:!=|<>)\s*$/, ' NOT IN ')
+          }
+          else if (/(?:>=|<=|>|<)\s*$/.test(text)) {
+            throw new Error(
+              'A list fragment cannot follow a comparison operator '
+              + 'other than = or !=; use NOT IN or a scalar value'
+            )
+          }
+          else if (/=\s*$/.test(text)) {
+            text = text.replace(/=\s*$/, 'IN ')
+          }
         }
         text += fragSql
         values.push(...val.values)
@@ -96,15 +114,13 @@ export function buildQuery(
         text += val.name
       }
       else if (Array.isArray(val)) {
-        if (/=\s*$/.test(text)) {
-          text = text.replace(/=\s*$/, 'IN ')
-        }
-        if (val.length === 0) {
-          text += '(NULL)'
-          continue
-        }
-        text += `(${val.map(() => '?').join(', ')})`
-        values.push(...val.map(normalizeValue))
+        // Security: never expand a bare array into IN (...). Unvalidated
+        // input (e.g. decoded JSON) could otherwise smuggle extra
+        // comparison guesses into a single-value placeholder.
+        throw new TypeError(
+          'Array values are not accepted as a single parameter; '
+          + 'wrap explicit lists with sql([...]) to expand them'
+        )
       }
       else {
         text += '?'
